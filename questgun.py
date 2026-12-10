@@ -1,0 +1,1340 @@
+# -*- coding: utf-8 -*-
+"""
+questgun.py — 把 SteamVR 手把（Quest Touch Pro 等）當成指哪打哪的光槍
+
+原理：讀手把在房間裡的 6DoF 姿態，算出「槍口射線」與電視平面的交點，
+      再把交點換成 Windows 絕對座標滑鼠。電視不動，所以站哪裡都指同一點。
+
+需求：Windows、Python 3.9+、SteamVR 已啟動且手把已連線
+安裝：pip install openvr numpy
+用法：
+    python questgun.py                  不帶參數：開啟設定視窗（打包成 exe 後雙擊也是這個）
+    python questgun.py --calibrate      第一次使用，或頭顯被移動過之後
+    python questgun.py --monitor 1      帶任何參數：不開視窗，直接沿用上次的校正執行
+    python questgun.py --hand left      改用左手把
+    python questgun.py --list-monitors  列出螢幕編號（電視不是主螢幕時用 --monitor N）
+    python questgun.py --selftest       不需要 VR，只用模擬資料檢查數學
+    python questgun.py --diagnose       檢查 SteamVR、頭顯連線、程式負擔、網路與防火牆
+執行中的鍵盤熱鍵：F8 暫停／恢復　F9 重新校正　F10 結束
+執行中微調準心：按住搖桿（R3）3 秒進入調整模式，推搖桿移動準心，再按住 3 秒存檔並退出
+"""
+import argparse
+import collections
+import ctypes
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+# ───────────────────────── 可調整的設定 ─────────────────────────
+# 手把按鍵 → 輸出。可用 "left" / "right" / "middle"（滑鼠鍵）或 "key:名稱"（見 SCANCODES）
+BINDINGS = {
+    "trigger": "left",    # 扳機 = 開槍
+    "grip":    "right",   # 側握鍵 = 右鍵（多數遊戲的換彈／副武器）
+    "a":       "middle",  # A / X 鍵
+    "b":       "right",   # B / Y 鍵 = 滑鼠右鍵（原本是鍵盤 1；要玩 MAME 需要開始鍵時改回 "key:1"）
+    "stick":   "key:5",   # 短按搖桿 = MAME 的投幣（長按 3 秒是進出準心調整模式，不會投幣）
+}
+OFFSCREEN_RELOAD = "right"   # 指向螢幕外扣扳機時改送這個鍵（畫面外換彈）；設成 None 則關閉
+SMOOTH_MIN_CUTOFF = 1.0      # 越小越穩但靜止時越「黏」
+SMOOTH_BETA = 10.0           # 越大快速甩槍時越跟手
+LOOP_HZ = 240
+MIN_AIM_DISTANCE = 0.8       # 校正槍口方向時，手把至少要離螢幕這麼遠（公尺）
+MAX_AIM_SPREAD = 8.0         # 各發方向的一致性超過這個角度就要求重做（度）
+AIM_TARGETS = [(0.5, 0.5), (0.15, 0.2), (0.85, 0.2), (0.85, 0.8), (0.15, 0.8)]   # 瞄準校正用的十字位置
+AIM_PASSES = 2               # 每個十字打幾輪
+AIM_ADJUST_DEG_PER_SEC = 8.0 # 準心調整模式中，搖桿推到底每秒移動幾度
+ADJUST_HOLD_SEC = 3.0        # 按住搖桿（R3）這麼久：進入準心調整模式；再按住這麼久：存檔並退出
+ADJUST_IDLE_EXIT_SEC = 30.0  # 調整模式中這麼久沒推搖桿，就自動存檔並退出，避免忘記關
+HABIT_CORRECTION = False     # 瞄準習慣修正：預設關閉。開了會依校正者的習慣縮放準心移動，換人玩就不準
+TV_DIAGONAL_INCH = None      # 電視對角線吋數；可用 --tv-inch 指定，校正時會核對量到的螢幕大小
+# 打包成 exe 之後 __file__ 會指向暫存資料夾，所以設定和校正檔要放在 exe 旁邊
+BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+CALIB_FILE = BASE_DIR / "questgun_calib.json"
+SETTINGS_FILE = BASE_DIR / "questgun_settings.json"
+# 點擊穩定：扣扳機的瞬間手會晃，游標一動 Windows 就把「點一下」當成「拖曳」，圖示就點不開
+CLICK_STABILIZE = True       # 按下滑鼠鍵時，把游標固定在按下前一瞬間的位置，直到放開或明顯移動
+CLICK_STABILIZE_IN_FULLSCREEN = False   # 前景是全螢幕程式（遊戲）時是否也套用。實測在遊戲裡會讓開槍不順，所以預設不套用
+CLICK_LOOKBACK = 0.06        # 取按下前多少秒的位置（避開扣扳機造成的晃動）
+CLICK_RADIUS = 0.025         # 按住時移動超過螢幕高度的這個比例，就視為要拖曳，游標恢復跟隨
+CLICK_MAX_FREEZE = 0.6       # 最多固定多少秒，超過就恢復跟隨（長按連射、拖曳不受影響）
+CLICK_REPEAT_WINDOW = 0.6    # 這段時間內在同一處再按一次，沿用上次的位置（讓連點兩下能成立）
+TRIGGER_POINT = 0.5          # 扳機（和側握鍵）按到多深算按下，0~1。越小越靈敏
+TRIGGER_RELEASE_GAP = 0.15   # 放回多少才算放開。原本是按到 0.7、放到 0.3，連按時行程太長
+SENS_X, SENS_Y = 1.0, 1.0    # 準心移動幅度（以螢幕中心為基準放大或縮小），由設定視窗調整
+SCANCODES = {"1": 0x02, "2": 0x03, "5": 0x06, "6": 0x07, "enter": 0x1C,
+             "esc": 0x01, "space": 0x39, "tab": 0x0F}
+
+
+# ───────────────────────── 純數學（不依賴 VR 或 Windows） ─────────────────────────
+def unit(v):
+    return v / np.linalg.norm(v)
+
+
+def fit_screen(tl, tr, br, bl):
+    """用四個角點擬合螢幕平行四邊形：螢幕上的點 = o + s*u + t*v（s 向右、t 向下，0~1）。
+    回傳 (o, u, v, 最大殘差公尺)。殘差大代表四個角量得不一致。"""
+    A = np.array([[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]], float)
+    P = np.array([tl, tr, br, bl], float)
+    X, *_ = np.linalg.lstsq(A, P, rcond=None)
+    return X[0], X[1], X[2], float(np.linalg.norm(A @ X - P, axis=1).max())
+
+
+def shift_plane(o, u, v, depth):
+    """把螢幕平面沿法線往「遠離玩家」的方向推 depth 公尺（補償碰角落時手把原點離螢幕的距離）。"""
+    return o + unit(np.cross(u, v)) * depth, u, v
+
+
+def intersect(o, u, v, p, d):
+    """射線 p + λd 與螢幕平面的交點，回傳 (s, t)；背對螢幕或平行時回傳 None。"""
+    try:
+        s, t, lam = np.linalg.solve(np.column_stack([u, v, -d]), p - o)
+    except np.linalg.LinAlgError:
+        return None
+    return (s, t) if lam > 0 else None
+
+
+def solve_aim(samples, o, u, v):
+    """由「瞄準已知目標」的樣本求出手把座標系裡的槍口方向，並順便估計平面深度修正。
+    samples: [(R, p, (s, t)), ...]　R 為手把旋轉矩陣、p 為位置、(s,t) 為當時瞄準的目標。
+    作法：正確的深度會讓不同座位量到的槍口方向彼此一致，所以對深度做一維搜尋取最一致者。
+    回傳 (aim 單位向量, depth 公尺, 一致性誤差角度)。"""
+    def evaluate(depth):
+        o2 = shift_plane(o, u, v, depth)[0]
+        dirs = np.array([R.T @ unit(o2 + s * u + t * v - p) for R, p, (s, t) in samples])
+        mean = unit(dirs.mean(axis=0))
+        ang = np.degrees(np.arccos(np.clip(dirs @ mean, -1, 1)))
+        return mean, float(np.sqrt((ang ** 2).mean()))
+
+    # 只有在樣本來自夠分散的位置時，深度才估得出來；否則維持 0
+    lateral = [float((p - o) @ unit(u)) for _, p, _ in samples]
+    depth = 0.0
+    if max(lateral) - min(lateral) > 0.6:
+        depth = min(np.arange(-0.03, 0.15, 0.002), key=lambda d: evaluate(d)[1])
+    aim, spread = evaluate(depth)
+    return aim, float(depth), spread
+
+
+def fit_gain(samples, o, u, v, aim):
+    """瞄準習慣修正。沒有準星時，人指向偏離中央的目標常會多轉或少轉一點，而且很規律。
+    這裡用校正時的落點，對左右、上下各擬合一條直線：修正後 = a * 落點 + b。
+    回傳 ([ax, bx, ay, by], 修正前平均誤差, 修正後平均誤差)，誤差以螢幕寬高的比例為單位的向量長度。"""
+    identity = [1.0, 0.0, 1.0, 0.0]
+    hits = [intersect(o, u, v, p, R @ aim) for R, p, _ in samples]
+    if any(h is None for h in hits):
+        return identity, None, None
+    hits, tg = np.array(hits), np.array([t for _, _, t in samples])
+    size = np.array([np.linalg.norm(u), np.linalg.norm(v)])
+    err = lambda h: float(np.linalg.norm((h - tg) * size, axis=1).mean())
+    gain = []
+    for ax in (0, 1):
+        if np.ptp(tg[:, ax]) < 0.3:           # 目標在這個方向上分得不夠開，不修正
+            gain += [1.0, 0.0]
+            continue
+        (a, b), *_ = np.linalg.lstsq(np.column_stack([hits[:, ax], np.ones(len(hits))]), tg[:, ax], rcond=None)
+        gain += [float(a), float(b)] if 0.6 <= a <= 1.5 else [1.0, 0.0]
+    before, after = err(hits), err(apply_gain(gain, hits))
+    # 只有在修正能把誤差減半以上時才採用；否則代表各發本身不夠一致，硬套修正只會讓手感變怪
+    return (gain, before, after) if after < 0.5 * before else (identity, before, before)
+
+
+def nudge_aim(aim, right, up):
+    """把槍口方向往右、往上轉一點（弧度）。準心會跟著往同一個方向移動。"""
+    ref = np.array([0.0, 1.0, 0.0]) if abs(aim[1]) < 0.95 else np.array([0.0, 0.0, -1.0])
+    r = unit(np.cross(aim, ref))
+    return unit(aim + right * r + up * np.cross(r, aim))
+
+
+def apply_gain(gain, st):
+    st = np.asarray(st, float)
+    return st * [gain[0], gain[2]] + [gain[1], gain[3]]
+
+
+class OneEuro:
+    """One Euro 濾波器：靜止時強力去抖，快速移動時幾乎不延遲。"""
+
+    def __init__(self, min_cutoff, beta, d_cutoff=1.0):
+        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
+        self.x = self.dx = self.t = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x, t):
+        x = np.asarray(x, float)
+        if self.x is None or t - self.t > 0.25:      # 第一筆，或中斷過久就重置
+            self.x, self.dx, self.t = x, np.zeros_like(x), t
+            return x
+        dt = max(t - self.t, 1e-4)
+        dx = (x - self.x) / dt
+        self.dx += self._alpha(self.d_cutoff, dt) * (dx - self.dx)
+        cutoff = self.min_cutoff + self.beta * float(np.linalg.norm(self.dx))
+        self.x = self.x + self._alpha(cutoff, dt) * (x - self.x)
+        self.t = t
+        return self.x
+
+
+# ───────────────────────── SteamVR ─────────────────────────
+class VR:
+    def __init__(self, hand, anchor="hmd"):
+        import openvr
+        self.ovr = openvr
+        self.anchor = anchor                  # "hmd"：以固定放著的頭顯為基準；"room"：以房間座標為基準
+        self.problem = None                   # read() 回傳 None 時的原因
+        self.hmd_speed = (0.0, 0.0)           # 頭顯的線速度（m/s）與角速度（rad/s）
+        self.freeze_check = True
+        self._hmd_key, self._hmd_changed = None, time.perf_counter()
+        try:
+            self.sys = openvr.init(openvr.VRApplication_Background)
+        except openvr.OpenVRError as e:
+            detail = f"（{e}）" if str(e) else ""
+            sys.exit(f"連不上 SteamVR{detail}。請先啟動 SteamVR，並確認頭顯已經連上。")
+        self.role = (openvr.TrackedControllerRole_LeftHand if hand == "left"
+                     else openvr.TrackedControllerRole_RightHand)
+        self.poses = (openvr.TrackedDevicePose_t * openvr.k_unMaxTrackedDeviceCount)()
+        self.predict = 0.0
+        self._held = {"trigger": False, "grip": False}
+
+    def _analog(self, name, value, bit):
+        """類比鍵加遲滯：超過觸發點才算按下，退回到觸發點以下一小段才算放開，避免在門檻附近抖動連發。
+        兩個門檻靠得越近、觸發點越淺，連按時手指需要移動的行程越短，連射就越快。"""
+        if value <= 0.0 and bit:              # 沒有回報類比值的裝置，只看按鍵位元
+            value = 1.0
+        if value > TRIGGER_POINT:
+            self._held[name] = True
+        elif value < max(TRIGGER_POINT - TRIGGER_RELEASE_GAP, 0.05):
+            self._held[name] = False
+        return self._held[name]
+
+    def read(self):
+        """回傳 (R 3x3, p 3, 按鍵 dict)；追蹤不可靠時回傳 None，原因放在 self.problem。
+
+        anchor 為 "hmd" 時，回傳的是手把「相對於頭顯」的姿態。Quest 重設追蹤原點時，頭顯和手把的
+        座標會一起變，相對姿態不受影響；所以只要頭顯實體沒被移動，校正就一直有效。"""
+        ovr = self.ovr
+        self.problem = None
+        idx = self.sys.getTrackedDeviceIndexForControllerRole(self.role)
+        if idx == ovr.k_unTrackedDeviceIndexInvalid:
+            self.problem = "SteamVR 裡找不到手把"
+            return None
+        self.sys.getDeviceToAbsoluteTrackingPose(ovr.TrackingUniverseRawAndUncalibrated, self.predict, self.poses)
+        to_np = lambda h: np.array([[h.m[r][c] for c in range(4)] for r in range(3)], float)
+        pose = self.poses[idx]
+        if not pose.bPoseIsValid or pose.eTrackingResult != ovr.TrackingResult_Running_OK:
+            self.problem = f"手把追蹤遺失（狀態碼 {int(pose.eTrackingResult)}）"
+            return None
+        M = to_np(pose.mDeviceToAbsoluteTracking)
+        if self.anchor == "hmd":
+            hp = self.poses[ovr.k_unTrackedDeviceIndex_Hmd]
+            if not hp.bPoseIsValid or hp.eTrackingResult != ovr.TrackingResult_Running_OK:
+                self.problem = f"頭顯追蹤遺失，鏡頭可能被擋住（狀態碼 {int(hp.eTrackingResult)}）"
+                return None
+            H = to_np(hp.mDeviceToAbsoluteTracking)
+            now, key = time.perf_counter(), H.tobytes()
+            if key != self._hmd_key:
+                self._hmd_key, self._hmd_changed = key, now
+            elif self.freeze_check and now - self._hmd_changed > 1.5:
+                self.problem = "頭顯的位置資料停住了，多半是進入待機"
+                return None
+            self.hmd_speed = (float(np.linalg.norm(list(hp.vVelocity.v))),
+                              float(np.linalg.norm(list(hp.vAngularVelocity.v))))
+            Rh, ph = H[:, :3], H[:, 3]
+            M = np.column_stack([Rh.T @ M[:, :3], Rh.T @ (M[:, 3] - ph)])
+        ok, st = self.sys.getControllerState(idx)
+        bits = st.ulButtonPressed if ok else 0
+        bit = lambda b: bool(bits >> b & 1)
+        btn = {
+            "trigger": self._analog("trigger", st.rAxis[1].x, bit(ovr.k_EButton_SteamVR_Trigger)),
+            "grip":    self._analog("grip", st.rAxis[2].x, bit(ovr.k_EButton_Grip)),
+            "a":       bit(ovr.k_EButton_A),
+            "b":       bit(ovr.k_EButton_ApplicationMenu),
+            "stick":   bit(ovr.k_EButton_SteamVR_Touchpad),
+            "axis":    (float(st.rAxis[0].x), float(st.rAxis[0].y)),   # 搖桿位置，-1 到 1
+        }
+        return M[:, :3], M[:, 3], btn
+
+    def haptic(self):
+        """讓手把短震一下（每次呼叫只有幾毫秒，要連續呼叫才有感覺）。"""
+        try:
+            idx = self.sys.getTrackedDeviceIndexForControllerRole(self.role)
+            if idx != self.ovr.k_unTrackedDeviceIndexInvalid:
+                self.sys.triggerHapticPulse(idx, 0, 3000)
+        except Exception:
+            pass
+
+    def snapshot(self):
+        """除錯用：記下頭顯與手把在兩種追蹤座標系裡的姿態，以及座標系的歸零矩陣。"""
+        ovr, out = self.ovr, {}
+        mat = lambda h: [[h.m[r][c] for c in range(4)] for r in range(3)]
+        idx = self.sys.getTrackedDeviceIndexForControllerRole(self.role)
+        for name, uni in (("standing", ovr.TrackingUniverseStanding),
+                          ("raw", ovr.TrackingUniverseRawAndUncalibrated)):
+            poses = (ovr.TrackedDevicePose_t * ovr.k_unMaxTrackedDeviceCount)()
+            self.sys.getDeviceToAbsoluteTrackingPose(uni, 0.0, poses)
+            for dev, i in (("hmd", 0), ("ctrl", idx)):
+                if i != ovr.k_unTrackedDeviceIndexInvalid and poses[i].bPoseIsValid:
+                    out[f"{dev}_{name}"] = mat(poses[i].mDeviceToAbsoluteTracking)
+                    out[f"{dev}_result"] = int(poses[i].eTrackingResult)
+                    out[f"{dev}_vel"] = [list(poses[i].vVelocity.v), list(poses[i].vAngularVelocity.v)]
+        out["anchor"] = self.anchor
+        out["hmd_activity"] = int(self.sys.getTrackedDeviceActivityLevel(ovr.k_unTrackedDeviceIndex_Hmd))
+        out["zero_raw_to_standing"] = mat(self.sys.getRawZeroPoseToStandingAbsoluteTrackingPose())
+        out["zero_seated_to_standing"] = mat(self.sys.getSeatedZeroPoseToStandingAbsoluteTrackingPose())
+        if idx != ovr.k_unTrackedDeviceIndexInvalid:
+            for key, prop in (("model", ovr.Prop_ModelNumber_String), ("system", ovr.Prop_TrackingSystemName_String),
+                              ("type", ovr.Prop_ControllerType_String)):
+                try:
+                    out[key] = self.sys.getStringTrackedDeviceProperty(idx, prop)
+                except Exception as e:
+                    out[key] = repr(e)
+        return out
+
+    def close(self):
+        self.ovr.shutdown()
+
+
+# ───────────────────────── Windows 輸入與螢幕 ─────────────────────────
+def win_setup():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # 讓座標以實體像素計
+    except Exception:
+        pass
+    ctypes.windll.winmm.timeBeginPeriod(1)               # 讓 sleep 精度到 1ms
+
+
+def list_monitors():
+    """回傳 [(x, y, w, h), ...]，主螢幕排第一。"""
+    from ctypes import wintypes
+    rects = []
+    PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                              ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+    def cb(_hmon, _hdc, rc, _lp):
+        r = rc.contents
+        rects.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        return True
+
+    enum = ctypes.windll.user32.EnumDisplayMonitors
+    enum.argtypes = [wintypes.HDC, ctypes.c_void_p, PROC, wintypes.LPARAM]
+    enum(None, None, PROC(cb), 0)
+    return sorted(rects, key=lambda r: ((r[0], r[1]) != (0, 0), r[0], r[1]))
+
+
+class Output:
+    """用 SendInput 送出絕對座標滑鼠與鍵盤掃描碼。"""
+    MOUSE = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
+
+    def __init__(self, rect):
+        from ctypes import wintypes
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("extra", ctypes.c_void_p)]
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                        ("time", wintypes.DWORD), ("extra", ctypes.c_void_p)]
+
+        class U(ctypes.Union):
+            _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+        class INPUT(ctypes.Structure):
+            _anonymous_ = ("u",)
+            _fields_ = [("type", wintypes.DWORD), ("u", U)]
+
+        self.INPUT, self.MI, self.KI = INPUT, MOUSEINPUT, KEYBDINPUT
+        self.user32 = ctypes.windll.user32
+        self.rect = rect
+        gm = self.user32.GetSystemMetrics
+        self.virt = (gm(76), gm(77), gm(78), gm(79))     # 虛擬桌面 x, y, w, h
+
+    def _send(self, inp):
+        self.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+    def _mouse(self, flags, dx=0, dy=0):
+        self._send(self.INPUT(type=0, mi=self.MI(dx, dy, 0, flags, 0, None)))
+
+    def move(self, s, t):
+        x, y, w, h = self.rect
+        vx, vy, vw, vh = self.virt
+        ax = round((x + s * (w - 1) - vx) * 65535 / max(vw - 1, 1))
+        ay = round((y + t * (h - 1) - vy) * 65535 / max(vh - 1, 1))
+        self._mouse(0x0001 | 0x8000 | 0x4000, ax, ay)    # MOVE | ABSOLUTE | VIRTUALDESK
+
+    def press(self, action, down):
+        if action in self.MOUSE:
+            self._mouse(self.MOUSE[action][0 if down else 1])
+        elif action.startswith("key:"):
+            flags = 0x0008 | (0 if down else 0x0002)     # SCANCODE | KEYUP
+            self._send(self.INPUT(type=1, ki=self.KI(0, SCANCODES[action[4:]], flags, 0, None)))
+
+    def key_down(self, vk):
+        return bool(self.user32.GetAsyncKeyState(vk) & 0x8000)
+
+    def fullscreen_app(self):
+        """前景視窗是否鋪滿目標螢幕（全螢幕或無邊框視窗的遊戲）。桌面、工作列、開始功能表不算。"""
+        from ctypes import wintypes
+        u = self.user32
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        hwnd = u.GetForegroundWindow()
+        if not hwnd:
+            return False
+        name = ctypes.create_unicode_buffer(128)
+        u.GetClassNameW(hwnd, name, 128)
+        if name.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                          "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland"):
+            return False
+        r = wintypes.RECT()
+        if not u.GetWindowRect(hwnd, ctypes.byref(r)):
+            return False
+        x, y, w, h = self.rect
+        return r.left <= x and r.top <= y and r.right >= x + w and r.bottom >= y + h
+
+
+# ───────────────────────── 校正流程 ─────────────────────────
+class CalibUI:
+    """鋪滿電視的全黑視窗，顯示指示文字與目標十字。"""
+
+    def __init__(self, rect):
+        import tkinter as tk
+        x, y, self.w, self.h = rect
+        self.root = tk.Tk()
+        self.root.overrideredirect(True)
+        self.root.geometry(f"{self.w}x{self.h}+{x}+{y}")
+        self.root.attributes("-topmost", True)
+        self.cv = tk.Canvas(self.root, bg="black", highlightthickness=0)
+        self.cv.pack(fill="both", expand=True)
+        self.cancelled = False
+        self.root.bind("<Escape>", lambda e: setattr(self, "cancelled", True))
+        self.root.focus_force()
+
+    def show(self, text, target=None, color="#00ff66"):
+        self.cv.delete("all")
+        ty = self.h * (0.5 if target is None or abs(target[1] - 0.5) > 0.15 else 0.2)
+        self.cv.create_text(self.w / 2, ty, text=text, fill="white", justify="center",
+                            font=("Microsoft JhengHei", max(self.h // 32, 14)))
+        if target is not None:
+            cx, cy, r = target[0] * (self.w - 1), target[1] * (self.h - 1), self.h // 14
+            self.cv.create_line(cx - r, cy, cx + r, cy, fill=color, width=4)
+            self.cv.create_line(cx, cy - r, cx, cy + r, fill=color, width=4)
+            self.cv.create_oval(cx - r / 2, cy - r / 2, cx + r / 2, cy + r / 2, outline=color, width=4)
+        self._status = None
+        self.pump()
+
+    def status(self, text):
+        """在畫面底部顯示（或清掉）一行紅色的狀態訊息。"""
+        if text == getattr(self, "_status", None):
+            return
+        self._status = text
+        self.cv.delete("status")
+        if text:
+            self.cv.create_text(self.w / 2, self.h * 0.9, text=text, fill="#ff5555", justify="center",
+                                font=("Microsoft JhengHei", max(self.h // 36, 13)), tags="status")
+
+    def pump(self):
+        self.root.update()
+
+    def close(self):
+        self.root.destroy()
+
+
+def wait_trigger(vr, ui):
+    """等待一次扣扳機，回傳扣下前約 80ms 的 (R, p)，避開扣扳機造成的晃動。"""
+    hist = collections.deque(maxlen=120)
+    released_since = None                    # 必須先放開扳機至少 0.25 秒才開始等
+    bad_since = None
+    while True:
+        ui.pump()
+        if ui.cancelled:
+            ui.close()
+            sys.exit("已取消校正。")
+        now = time.perf_counter()
+        s = vr.read()
+        if s is None:                        # 追蹤不可靠：超過 0.7 秒就把原因顯示在畫面上
+            bad_since = bad_since or now
+            if now - bad_since > 0.7:
+                ui.status("現在不能取樣：" + (getattr(vr, "problem", None) or "收不到追蹤資料"))
+            released_since = None
+            hist.clear()
+        else:
+            if bad_since is not None:
+                bad_since = None
+                ui.status("")
+            R, p, btn = s
+            if not btn["trigger"]:
+                if released_since is None:
+                    released_since = now
+                hist.append((now, R, p, getattr(vr, "hmd_speed", (0.0, 0.0))))
+            else:
+                if released_since is not None and now - released_since >= 0.25 and hist:
+                    _, R0, p0, (lin, ang) = min(hist, key=lambda h: abs(h[0] - (now - 0.08)))
+                    if lin <= 0.05 and ang <= 0.3:
+                        ui.status("")
+                        return R0, p0
+                    ui.status("這一發不算：頭顯正在移動。頭顯要放在固定的地方，不能戴著或拿著。")
+                released_since = None
+                hist.clear()
+        time.sleep(0.004)
+
+
+def _dump(vr, R, p):
+    d = {"R": np.asarray(R).tolist(), "p": np.asarray(p).tolist(), "time": time.time()}
+    try:
+        d.update(vr.snapshot())
+    except Exception as e:
+        d["snapshot_error"] = repr(e)
+    return d
+
+
+def describe_position(o, u, v, p):
+    """把手把位置換成相對螢幕的白話描述，方便和實際坐的位置對照。"""
+    d = p - (o + 0.5 * u + 0.5 * v)
+    front, side, up = -(d @ unit(np.cross(u, v))), d @ unit(u), -(d @ unit(v))
+    text = (f"離螢幕平面 {front * 100:.0f} cm、在螢幕中心{'右' if side > 0 else '左'}邊 {abs(side) * 100:.0f} cm、"
+            f"比螢幕中心{'高' if up > 0 else '低'} {abs(up) * 100:.0f} cm")
+    return text + ("（算出來在螢幕背面，不合理）" if front < 0 else "")
+
+
+def calibrate(vr, rect):
+    debug = {"rect": list(rect), "tv_inch": TV_DIAGONAL_INCH, "corners": [], "rounds": []}
+    debug_file = CALIB_FILE.with_name("questgun_debug.json")
+    ui = CalibUI(rect)
+    anchor = getattr(vr, "anchor", "room")
+    debug["anchor"] = anchor
+    if anchor == "hmd":
+        ui.show("開始前：頭顯要放在固定的地方\n\n"
+                "把頭顯放在桌上或架子上，鏡頭朝向房間、不要被擋住。\n"
+                "它必須保持喚醒，而且從現在到玩完都不要碰它。\n\n"
+                "放好之後，拿著手把扣一下扳機開始\n\n（Esc 取消）")
+        wait_trigger(vr, ui)
+    corners = [("左上角", (0, 0)), ("右上角", (1, 0)), ("右下角", (1, 1)), ("左下角", (0, 1))]
+    note = ""
+    while True:
+        pts = []
+        for name, pos in corners:
+            ui.show(f"{note}步驟 1／2：量螢幕位置\n\n把手把前端貼在螢幕【{name}】的畫面邊緣\n然後扣一下扳機\n\n（Esc 取消）",
+                    pos, "#ffcc00")
+            R, p = wait_trigger(vr, ui)
+            pts.append(p)
+            debug["corners"].append({"name": name, **_dump(vr, R, p)})
+        o, u, v, resid = fit_screen(*pts)
+        width_m, height_m = np.linalg.norm(u), np.linalg.norm(v)
+        aspect_err = abs((width_m / height_m) / (rect[2] / rect[3]) - 1)
+        size_note, size_ok = "", True
+        if TV_DIAGONAL_INCH:                  # 有給電視尺寸就順便核對量到的大小
+            ratio = rect[2] / rect[3]
+            exp_w = TV_DIAGONAL_INCH * 0.0254 * ratio / math.hypot(ratio, 1)
+            size_ok = abs(width_m / exp_w - 1) < 0.08 and abs(height_m / (exp_w / ratio) - 1) < 0.08
+            size_note = f"\n{TV_DIAGONAL_INCH:g} 吋電視的畫面應該是 {exp_w * 100:.0f} × {exp_w / ratio * 100:.0f} cm。"
+        if resid < 0.03 and aspect_err < 0.15 and width_m > 0.3 and size_ok:
+            break
+        note = (f"量到的螢幕不對（寬 {width_m * 100:.0f} × 高 {height_m * 100:.0f} cm、"
+                f"誤差 {resid * 100:.1f} cm、長寬比偏差 {aspect_err * 100:.0f}%），請重量一次。{size_note}\n"
+                f"要走到電視前，讓手把真的碰到畫面的四個角。\n\n")
+    print(f"螢幕量到 {width_m * 100:.0f} × {height_m * 100:.0f} cm（角點誤差 {resid * 100:.1f} cm，"
+          f"長寬比偏差 {aspect_err * 100:.0f}%）")
+
+    targets = AIM_TARGETS
+    total = len(targets) * AIM_PASSES
+    note = ""
+    while True:
+        samples, shots = [], []
+        for rnd in range(AIM_PASSES):
+            for i, tgt in enumerate(targets, 1):
+                warn = ""
+                while True:
+                    ui.show(f"{note}{warn}步驟 2／2：校正瞄準\n\n到平常玩的位置（沙發上），用玩遊戲時的握法和姿勢\n"
+                            f"瞄準十字再扣扳機（{rnd * len(targets) + i}／{total}）", tgt)
+                    R, p = wait_trigger(vr, ui)
+                    dist = float(np.linalg.norm(o + tgt[0] * u + tgt[1] * v - p))
+                    if dist >= MIN_AIM_DISTANCE:
+                        break
+                    warn = (f"太近了：手把離十字只有 {dist * 100:.0f} cm。\n"
+                            f"這一步不是用碰的，請退到至少 {MIN_AIM_DISTANCE * 100:.0f} cm 外再瞄準。\n\n")
+                note = ""
+                samples.append((R, p, tgt))
+                shots.append({"target": list(tgt), **_dump(vr, R, p)})
+        aim, depth, spread = solve_aim(samples, o, u, v)
+        o2 = shift_plane(o, u, v, depth)[0]
+        print("各發：" + "、".join(
+            f"距離 {np.linalg.norm(o2 + s * u + t * v - p) * 100:.0f} cm 偏 "
+            f"{math.degrees(math.acos(float(np.clip((R.T @ unit(o2 + s * u + t * v - p)) @ aim, -1, 1)))):.1f}°"
+            for R, p, (s, t) in samples))
+        if spread > MAX_AIM_SPREAD:           # 把幾種可能的錯誤各試一次，看哪一種能讓各發對得起來
+            alt = {"旋轉轉置": [(R.T, p, t) for R, p, t in samples],
+                   "左右鏡射": [(R, p, (1 - s, t)) for R, p, (s, t) in samples],
+                   "上下鏡射": [(R, p, (s, 1 - t)) for R, p, (s, t) in samples],
+                   "上下左右鏡射": [(R, p, (1 - s, 1 - t)) for R, p, (s, t) in samples]}
+            print(f"診斷：原本 {spread:.1f}°、" + "、".join(f"{k} {solve_aim(sm, o, u, v)[2]:.1f}°" for k, sm in alt.items()))
+        print("程式算出你的位置：" + describe_position(o, u, v, samples[0][1]))
+        gain, err_before, err_after = fit_gain(samples, o2, u, v, aim)
+        if not HABIT_CORRECTION:
+            gain, err_after = [1.0, 0.0, 1.0, 0.0], err_before
+            if err_before is not None:
+                print(f"瞄準習慣修正：關閉；平均落點誤差 {err_before * 100:.1f} cm")
+        elif err_before is not None and gain != [1.0, 0.0, 1.0, 0.0]:
+            print(f"瞄準習慣修正：左右 ×{gain[0]:.2f}、上下 ×{gain[2]:.2f}；"
+                  f"平均落點誤差 {err_before * 100:.1f} cm → {err_after * 100:.1f} cm")
+        elif err_before is not None:
+            print(f"瞄準習慣修正：不採用（各發不夠一致）；平均落點誤差 {err_before * 100:.1f} cm")
+        debug["rounds"].append({"spread": spread, "depth": depth, "aim": aim.tolist(), "gain": gain, "shots": shots})
+        debug.update(o=o.tolist(), u=u.tolist(), v=v.tolist())
+        try:
+            debug_file.write_text(json.dumps(debug), encoding="utf-8")
+        except Exception as e:
+            print(f"除錯資料寫入失敗：{e}")
+        if spread <= MAX_AIM_SPREAD:
+            break
+        if len(debug["rounds"]) >= 2:         # 連續兩輪都不一致就不是手抖的問題，停下來查原因
+            ui.show(f"兩輪的方向都對不起來（{spread:.1f}°），先停在這裡。\n資料已經存下來，不用再重做。")
+            t_end = time.perf_counter() + 4
+            while time.perf_counter() < t_end:
+                ui.pump()
+                time.sleep(0.02)
+            ui.close()
+            sys.exit(f"校正沒有完成。除錯資料已存到 {debug_file.name}。")
+        note = (f"各發反推出的槍口方向彼此差太多（{spread:.1f}°），這次不採用，請再做一輪。\n"
+                f"每一發都要握穩、真的對準十字之後再扣扳機。（Esc 取消）\n\n")
+    ui.show(f"校正完成\n\n螢幕 {width_m * 100:.0f} × {height_m * 100:.0f} cm　角點誤差 {resid * 100:.1f} cm\n"
+            f"瞄準一致性 {spread:.1f}°"
+            + (f"　平均落點誤差 {err_after * 100:.1f} cm" if err_after is not None else ""))
+    t_end = time.perf_counter() + 3
+    while time.perf_counter() < t_end:
+        ui.pump()
+        time.sleep(0.02)
+    ui.close()
+    cal = {"o": o.tolist(), "u": u.tolist(), "v": v.tolist(), "aim": aim.tolist(),
+           "depth": depth, "gain": gain, "monitor": list(rect), "anchor": anchor}
+    CALIB_FILE.write_text(json.dumps(cal, indent=2), encoding="utf-8")
+    print(f"校正已存到 {CALIB_FILE.name}（瞄準一致性 {spread:.1f}°）")
+    return cal
+
+
+# ───────────────────────── 主迴圈 ─────────────────────────
+def run(vr, out, cal, rect):
+    def load(c):
+        o, u, v = shift_plane(np.array(c["o"]), np.array(c["u"]), np.array(c["v"]), c["depth"])
+        return o, u, v, np.array(c["aim"]), c.get("gain", [1.0, 0.0, 1.0, 0.0])
+
+    o, u, v, aim, gain = load(cal)
+    filt = OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA)
+    trail = collections.deque(maxlen=120)       # 最近的游標位置，供點擊穩定回頭取樣
+    freeze, last_click = None, None             # (開始時間, 固定的位置)
+    stabilize, stabilize_checked = CLICK_STABILIZE, 0.0
+    screen_px = np.array([rect[2], rect[3]], float)
+    held = {}                                   # 手把按鍵 → 目前按住的輸出
+    last_problem = None
+    adjust_mode, stick_since, hold_used, last_nudge, tap_until, buzz_until = False, None, False, 0.0, None, 0.0
+    t_prev = time.perf_counter()
+
+    def signal(entering):
+        """進出調整模式的提示：電腦發出嗶聲（進入一聲高音，退出兩聲低音），手把同時震動。"""
+        try:
+            import threading
+            import winsound
+            notes = [(1200, 150)] if entering else [(900, 100), (600, 160)]
+            threading.Thread(target=lambda: [winsound.Beep(f, d) for f, d in notes], daemon=True).start()
+        except Exception:
+            pass
+
+    def save_adjust(reason):
+        cal["aim"] = aim.tolist()
+        CALIB_FILE.write_text(json.dumps(cal, indent=2), encoding="utf-8")
+        moved = math.degrees(math.acos(float(np.clip(aim @ aim0, -1, 1))))
+        print(f"準心調整模式：{reason}，已儲存（和校正結果相差 {moved:.1f}°）")
+    aim0 = aim.copy()
+    paused, prev_keys = False, {0x77: False, 0x78: False, 0x79: False}
+    if not HABIT_CORRECTION:
+        gain = [1.0, 0.0, 1.0, 0.0]             # 關閉時，即使校正檔裡存有修正值也不套用
+    print("執行中：F8 暫停／恢復　F9 重新校正　F10 結束　｜　按住搖桿 3 秒：進出準心調整模式")
+
+    active = collections.Counter()              # 輸出 → 目前有幾顆手把按鍵按著它（兩顆鍵可以對應同一個輸出）
+
+    def hold(name, action):
+        held[name] = action
+        active[action] += 1
+        if active[action] == 1:
+            out.press(action, True)
+
+    def release(name):
+        action = held.pop(name)
+        active[action] -= 1
+        if active[action] == 0:                 # 最後一顆放開時才真的放開
+            out.press(action, False)
+
+    def release_all():
+        for name in list(held):
+            release(name)
+
+    try:
+        while True:
+            t0 = time.perf_counter()
+            edge = {}
+            for vk in prev_keys:
+                d = out.key_down(vk)
+                edge[vk], prev_keys[vk] = d and not prev_keys[vk], d
+            if edge[0x79]:
+                break
+            if edge[0x77]:
+                paused = not paused
+                print("已暫停" if paused else "已恢復")
+            if edge[0x78]:
+                release_all()
+                cal = calibrate(vr, rect)
+                o, u, v, aim, gain = load(cal)
+                if not HABIT_CORRECTION:
+                    gain = [1.0, 0.0, 1.0, 0.0]
+                aim0 = aim.copy()
+
+            s = None if paused else vr.read()
+            if s is None:
+                release_all()
+                problem = None if paused else vr.problem
+                if problem != last_problem and problem:
+                    print("暫停輸出：" + problem)
+                last_problem = problem
+                time.sleep(0.02)
+                continue
+            if last_problem:
+                print("追蹤恢復")
+                last_problem = None
+            R, p, btn = s
+            dt, t_prev = min(t0 - t_prev, 0.05), t0
+
+            # 搖桿鍵：短按 = 送出綁定的按鍵；按住 ADJUST_HOLD_SEC 秒 = 進入或退出準心調整模式
+            stick, (sx, sy) = btn["stick"], btn.get("axis", (0.0, 0.0))
+            if stick:
+                if stick_since is None:
+                    stick_since, hold_used = t0, False
+                elif not hold_used and t0 - stick_since >= ADJUST_HOLD_SEC:
+                    hold_used, adjust_mode = True, not adjust_mode
+                    last_nudge, buzz_until = t0, t0 + (0.25 if adjust_mode else 0.5)
+                    signal(adjust_mode)
+                    if adjust_mode:
+                        print("準心調整模式：開始。推搖桿移動準心，再按住搖桿 3 秒存檔並退出。")
+                    else:
+                        save_adjust("結束")
+            elif stick_since is not None:
+                if not hold_used and not adjust_mode and BINDINGS.get("stick"):
+                    out.press(BINDINGS["stick"], True)      # 短按：放開時送出一下
+                    tap_until = t0 + 0.08
+                stick_since = None
+            if tap_until is not None and t0 >= tap_until:
+                out.press(BINDINGS["stick"], False)
+                tap_until = None
+            if adjust_mode:
+                if not stick and (abs(sx) > 0.3 or abs(sy) > 0.3):      # 按著搖桿時不移動，免得進出時推歪
+                    step = math.radians(AIM_ADJUST_DEG_PER_SEC) * dt
+                    aim = nudge_aim(aim, sx * step, sy * step)
+                    last_nudge = t0
+                elif t0 - last_nudge > ADJUST_IDLE_EXIT_SEC:
+                    adjust_mode, buzz_until = False, t0 + 0.5
+                    signal(False)
+                    save_adjust(f"{ADJUST_IDLE_EXIT_SEC:.0f} 秒沒有操作，自動結束")
+            if t0 < buzz_until and hasattr(vr, "haptic"):
+                vr.haptic()
+
+            hit = intersect(o, u, v, p, R @ aim)
+            if hit is not None:
+                hit = 0.5 + (apply_gain(gain, hit) - 0.5) * [SENS_X, SENS_Y]
+            on_screen = hit is not None and 0 <= hit[0] <= 1 and 0 <= hit[1] <= 1
+            pos = filt(np.clip(hit, 0, 1), t0) if hit is not None else None
+            if pos is not None:
+                trail.append((t0, pos))
+
+            # 點擊穩定只用在桌面操作；每半秒看一次前景是不是全螢幕程式
+            if CLICK_STABILIZE and not CLICK_STABILIZE_IN_FULLSCREEN and t0 - stabilize_checked > 0.5:
+                stabilize_checked = t0
+                check = getattr(out, "fullscreen_app", None)
+                try:
+                    now_on = not (check() if check else False)
+                except Exception:
+                    now_on = True
+                if now_on != stabilize:
+                    stabilize, freeze = now_on, None
+                    print("點擊穩定：" + ("啟用（桌面）" if now_on else "停用（全螢幕程式）"))
+            elif not CLICK_STABILIZE or CLICK_STABILIZE_IN_FULLSCREEN:
+                stabilize = CLICK_STABILIZE
+
+            # 點擊穩定：有滑鼠鍵剛被按下時，把游標定在按下前一瞬間的位置
+            mouse_held = any(a in Output.MOUSE for a in held.values())
+            pressing = [n for n, a in BINDINGS.items() if n != "stick" and btn[n] and n not in held
+                        and (OFFSCREEN_RELOAD if n == "trigger" and not on_screen and OFFSCREEN_RELOAD else a) in Output.MOUSE]
+            if stabilize and pressing and pos is not None and not mouse_held:
+                _, anchor = min(trail, key=lambda e: abs(e[0] - (t0 - CLICK_LOOKBACK)))
+                if last_click is not None and t0 - last_click[0] < CLICK_REPEAT_WINDOW \
+                        and np.linalg.norm((anchor - last_click[1]) * screen_px) < CLICK_RADIUS * screen_px[1]:
+                    anchor = last_click[1]
+                freeze, last_click = (t0, anchor), (t0, anchor)
+            if freeze is not None and pos is not None and (
+                    t0 - freeze[0] > CLICK_MAX_FREEZE
+                    or np.linalg.norm((pos - freeze[1]) * screen_px) > CLICK_RADIUS * screen_px[1]
+                    or not (mouse_held or pressing)):
+                freeze = None
+            if pos is not None:
+                out.move(*(freeze[1] if freeze is not None else pos))
+            for name, action in BINDINGS.items():
+                if name == "stick":               # 搖桿鍵在上面另外處理
+                    continue
+                if btn[name] and name not in held:
+                    if name == "trigger" and not on_screen and OFFSCREEN_RELOAD:
+                        action = OFFSCREEN_RELOAD
+                    hold(name, action)
+                elif not btn[name] and name in held:
+                    release(name)
+            time.sleep(max(0.0, 1 / LOOP_HZ - (time.perf_counter() - t0)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        release_all()
+        if tap_until is not None:
+            out.press(BINDINGS["stick"], False)
+        if adjust_mode:
+            save_adjust("程式結束")
+
+
+# ───────────────────────── 自我測試（模擬） ─────────────────────────
+def selftest(seed=0):
+    rng = np.random.default_rng(seed)
+
+    def rot(axis, deg):
+        a, th = unit(np.array(axis, float)), math.radians(deg)
+        K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+        return np.eye(3) + math.sin(th) * K + (1 - math.cos(th)) * K @ K
+
+    def rot_between(a, b):
+        ax = np.cross(a, b)
+        if np.linalg.norm(ax) < 1e-9:
+            return np.eye(3)
+        return rot(ax, math.degrees(math.atan2(np.linalg.norm(ax), a @ b)))
+
+    # 真實世界：1.21 × 0.68 m（55 吋）的電視，稍微斜放
+    Rs = rot([0, 1, 0], 20)
+    o_t, u_t, v_t = np.array([0.5, 1.5, -2.0]), Rs @ [1.21, 0, 0], Rs @ [0, -0.68, 0]
+    n_t = unit(np.cross(u_t, v_t))
+    aim_t = rot([0, 1, 0], 3) @ rot([1, 0, 0], -35) @ np.array([0, 0, -1.0])   # 槍口相對手把往下 35°
+    tip, noise_pos, noise_ang = 0.04, 0.003, 0.1    # 手把原點離螢幕 4cm；追蹤雜訊 3mm / 0.1°
+
+    def pose_aiming(p, target):
+        d = unit(target - p)
+        R = rot(d, rng.uniform(-30, 30)) @ rot_between(aim_t, d)
+        R = rot(rng.normal(size=3), rng.normal(0, noise_ang)) @ R
+        return R, p + rng.normal(0, noise_pos, 3)
+
+    corner = lambda s, t: o_t + s * u_t + t * v_t - n_t * tip + rng.normal(0, noise_pos, 3)
+    o, u, v, resid = fit_screen(corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1))
+    centre = o_t + 0.5 * u_t + 0.5 * v_t
+    seat = lambda side: centre - n_t * 3.0 + unit(u_t) * side + np.array([0, -0.4, 0])  # 3m 外的沙發
+    samples = [(*pose_aiming(seat(side), o_t + s * u_t + t * v_t), (s, t))
+               for side in (-1.2, 1.2) for s, t in [(0.5, 0.5), (0.2, 0.25), (0.8, 0.75)]]
+    aim, depth, spread = solve_aim(samples, o, u, v)
+
+    def error_cm(depth_used, aim_used):
+        o2 = shift_plane(o, u, v, depth_used)[0]
+        errs = []
+        for _ in range(2000):
+            s, t = rng.uniform(0.05, 0.95, 2)
+            R, p = pose_aiming(seat(rng.uniform(-1.5, 1.5)), o_t + s * u_t + t * v_t)
+            h = intersect(o2, u, v, p, R @ aim_used)
+            errs.append(np.linalg.norm((h[0] - s) * u_t + (h[1] - t) * v_t) * 100)
+        return float(np.mean(errs)), float(np.percentile(errs, 95))
+
+    aim0 = unit(np.mean([R.T @ unit(o + s * u + t * v - p) for R, p, (s, t) in samples], axis=0))
+    print(f"角點殘差 {resid * 100:.2f} cm；估得槍口方向誤差 "
+          f"{math.degrees(math.acos(min(1, aim @ aim_t))):.2f}°；深度修正 {depth * 100:.1f} cm（真值 {tip * 100:.0f}）")
+    m0, p0 = error_cm(0.0, aim0)
+    m1, p1 = error_cm(depth, aim)
+    print(f"沙發各處落點誤差　無深度修正：平均 {m0:.1f} cm／95% {p0:.1f} cm　有深度修正：平均 {m1:.1f} cm／95% {p1:.1f} cm")
+    assert intersect(o, u, v, seat(0), unit(seat(0) - centre)) is None, "背對螢幕應判為沒打中"
+    assert m1 < 2.0 and m1 <= m0, "校正後誤差過大"
+    print("自我測試通過")
+
+
+# ───────────────────────── 診斷 ─────────────────────────
+DIAG_FILE = BASE_DIR / "questgun_diag.txt"
+WATCHED_PROCESSES = {
+    "vrserver.exe": "SteamVR", "vrcompositor.exe": "SteamVR 合成器", "steam.exe": "Steam",
+    "ovrserver_x64.exe": "Meta Quest Link 的背景服務", "oculusclient.exe": "Meta Quest Link 程式",
+    "virtualdesktop.streamer.exe": "Virtual Desktop Streamer", "alvr dashboard.exe": "ALVR",
+    "steamvr_desktop_game_theater.exe": "SteamVR 桌面劇院（舊版）",
+}
+
+
+def _run_cmd(args, timeout=25):
+    import subprocess
+    r = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=0x08000000)   # 不跳出黑視窗
+    return r.stdout.decode("utf-8", errors="replace") or r.stdout.decode("mbcs", errors="replace")
+
+
+def diagnose(hand="right", seconds=4.0):
+    """檢查「誰在用頭顯、頭顯裡在顯示什麼、這支程式佔多少資源、網路和防火牆」，結果存成文字檔。"""
+    lines, notes = [], []
+    add = lines.append
+    add(f"QuestGun 診斷　{time.strftime('%Y-%m-%d %H:%M:%S')}")
+
+    def section(title, fn):
+        add(f"\n【{title}】")
+        try:
+            fn()
+        except SystemExit as e:
+            add(f"  無法檢查：{e}")
+        except Exception as e:
+            add(f"  檢查時出錯：{e!r}")
+
+    procs = {}                                   # pid → 程式名稱
+
+    def check_processes():
+        import csv
+        import io
+        for row in csv.reader(io.StringIO(_run_cmd(["tasklist", "/fo", "csv", "/nh"]))):
+            if len(row) >= 2 and row[1].isdigit():
+                procs[int(row[1])] = row[0]
+        running = {n.lower() for n in procs.values()}
+        for exe, label in WATCHED_PROCESSES.items():
+            add(f"  {'執行中' if exe in running else '沒有執行'}　{label}（{exe}）")
+        links = [l for e, l in WATCHED_PROCESSES.items() if e in running
+                 and e in ("ovrserver_x64.exe", "virtualdesktop.streamer.exe", "alvr dashboard.exe")]
+        if len(links) > 1:
+            notes.append("同時有多個串流程式在執行：" + "、".join(links) + "。建議只留實際在用的那一個。")
+
+    def check_steamvr():
+        import ctypes as ct
+        vr = VR(hand, "hmd")
+        try:
+            ovr, sysv = vr.ovr, vr.sys
+            text = lambda i, prop: sysv.getStringTrackedDeviceProperty(i, prop)
+            hmd = ovr.k_unTrackedDeviceIndex_Hmd
+            driver = text(hmd, ovr.Prop_TrackingSystemName_String)
+            add(f"  頭顯：{text(hmd, ovr.Prop_ManufacturerName_String)} {text(hmd, ovr.Prop_ModelNumber_String)}")
+            add(f"  SteamVR 是透過哪個驅動連到頭顯：{driver}")
+            add("    （oculus＝Meta Quest Link 或 Virtual Desktop；vrlink＝Steam Link；alvr＝ALVR）")
+            level = int(sysv.getTrackedDeviceActivityLevel(hmd))
+            add(f"  頭顯狀態：{ {0: '閒置', 1: '使用中', 2: '使用中（即將逾時）', 3: '待機', 4: '閒置逾時'}.get(level, level) }")
+            if level in (3, 4):
+                notes.append("頭顯目前是待機狀態，手把的位置不會更新。")
+            add(f"  頭顯更新率：{sysv.getFloatTrackedDeviceProperty(hmd, ovr.Prop_DisplayFrequency_Float):.0f} Hz")
+
+            pid = ovr.VRApplications().getCurrentSceneProcessId()
+            if pid:
+                try:
+                    key = ovr.VRApplications().getApplicationKeyByProcessId(pid)
+                except Exception:
+                    key = "?"
+                add(f"  頭顯裡正在顯示的程式：{procs.get(pid, '未知')}（pid {pid}，{key}）")
+                notes.append(f"頭顯裡有程式在顯示畫面（{procs.get(pid, key)}）。這會讓顯卡多畫、多串流一份，"
+                             "幀數會下降。只當感測器用時，頭顯裡應該是空白場景。")
+            else:
+                add("  頭顯裡正在顯示的程式：沒有（空白場景，負擔最小）")
+
+            # 合成器的畫面時間：取樣一段時間，看 SteamVR 自己畫得順不順
+            comp = ovr.VRCompositor()
+
+            def timing():
+                t = ovr.Compositor_FrameTiming()
+                t.m_nSize = ct.sizeof(ovr.Compositor_FrameTiming)
+                return t if comp.function_table.getFrameTiming(ct.byref(t), 0) else None
+            first, gpu, dropped, t_start = timing(), [], 0, time.perf_counter()
+
+            # 同時量這支程式自己讀取位置的花費
+            cpu0, reads, read_ms, bad = time.process_time(), 0, [], {}
+            while time.perf_counter() - t_start < seconds:
+                t0 = time.perf_counter()
+                if vr.read() is None:
+                    bad[vr.problem] = bad.get(vr.problem, 0) + 1
+                read_ms.append((time.perf_counter() - t0) * 1000)
+                reads += 1
+                if reads % 24 == 0:
+                    ft = timing()
+                    if ft is not None:
+                        gpu.append(ft.m_flTotalRenderGpuMs)
+                        dropped += ft.m_nNumDroppedFrames
+                time.sleep(max(0.0, 1 / LOOP_HZ - (time.perf_counter() - t0)))
+            wall = time.perf_counter() - t_start
+            last = timing()
+            if first is not None and last is not None:
+                add(f"  SteamVR 合成器：約 {(last.m_nFrameIndex - first.m_nFrameIndex) / wall:.0f} 張／秒，"
+                    f"顯卡每張 {np.mean(gpu):.1f} 毫秒，取樣中掉幀 {dropped} 次")
+            else:
+                add("  SteamVR 合成器：拿不到畫面時間資料")
+
+            add(f"\n【這支程式的負擔（取樣 {wall:.0f} 秒）】")
+            cpu = (time.process_time() - cpu0) / wall * 100
+            add(f"  每秒讀取 {reads / wall:.0f} 次，每次平均 {np.mean(read_ms):.2f} 毫秒，最久 {np.max(read_ms):.1f} 毫秒")
+            add(f"  佔用 CPU：一顆核心的 {cpu:.0f}%　不使用顯卡")
+            for reason, n in bad.items():
+                add(f"  有 {n} 次讀不到可用的位置：{reason}")
+            if cpu > 40:
+                notes.append(f"這支程式佔了一顆核心的 {cpu:.0f}%，比預期高。可以把 LOOP_HZ 從 {LOOP_HZ} 調低。")
+            if bad:
+                notes.append("追蹤資料有中斷：" + "；".join(f"{r}（{n} 次）" for r, n in bad.items()))
+        finally:
+            vr.close()
+
+    def check_network():
+        ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+              "Get-NetConnectionProfile | ForEach-Object { '  網路 ' + $_.Name + '（' + $_.InterfaceAlias + '）：' + $_.NetworkCategory }; "
+              "'  防火牆放行的相關規則（名稱｜適用的網路類型）：'; "
+              "Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow | "
+              "Where-Object { $_.DisplayName -match 'Steam|Virtual Desktop|Oculus|Meta Quest|ALVR' } | "
+              "ForEach-Object { '    ' + $_.DisplayName + '｜' + $_.Profile } | Sort-Object -Unique")
+        out = _run_cmd(["powershell", "-NoProfile", "-Command", ps], timeout=40).rstrip()
+        add(out if out.strip() else "  沒有取得資料")
+        if "Private" in out.split("防火牆")[0] and "Steam" in out:
+            rules = [l for l in out.splitlines() if l.startswith("    ") and "Steam" in l]
+            if rules and not any(("Private" in l.split("｜")[-1]) or ("Any" in l.split("｜")[-1]) for l in rules):
+                notes.append("目前網路是私人（Private），但 Steam 的防火牆規則都沒有包含私人網路。這會讓串流連線被擋。")
+
+    section("相關程式", check_processes)
+    section("SteamVR 與頭顯", check_steamvr)
+    section("網路與防火牆", check_network)
+    add("\n【可能有問題的地方】")
+    lines.extend(f"  - {n}" for n in notes) if notes else add("  沒有發現明顯的問題。")
+    report = "\n".join(lines)
+    try:
+        DIAG_FILE.write_text(report, encoding="utf-8")
+    except Exception as e:
+        report += f"\n（診斷檔寫入失敗：{e}）"
+    print(report)
+    return report
+
+
+def button_test(hand="right", seconds=25.0):
+    """按鍵測試：記錄 SteamVR 回報的原始按鍵資料，和這支程式據此會送出什麼。不會真的送出滑鼠或鍵盤。"""
+    names = {0: "System", 1: "ApplicationMenu", 2: "Grip", 7: "A", 32: "Axis0(搖桿)", 33: "Axis1(扳機)",
+             34: "Axis2", 35: "Axis3", 36: "Axis4"}
+    out_file = BASE_DIR / "questgun_buttons.txt"
+    lines = [f"QuestGun 按鍵測試　{time.strftime('%Y-%m-%d %H:%M:%S')}"]
+
+    def add(text):
+        lines.append(text)
+        print(text)
+
+    class XGamepad(ctypes.Structure):
+        _fields_ = [("buttons", ctypes.c_ushort), ("lt", ctypes.c_ubyte), ("rt", ctypes.c_ubyte),
+                    ("lx", ctypes.c_short), ("ly", ctypes.c_short), ("rx", ctypes.c_short), ("ry", ctypes.c_short)]
+
+    class XState(ctypes.Structure):
+        _fields_ = [("packet", ctypes.c_uint), ("pad", XGamepad)]
+
+    xinput = None
+    for dll in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+        try:
+            xinput = getattr(ctypes.windll, dll)
+            break
+        except Exception:
+            pass
+
+    def pads():
+        """目前接著的 XInput 遊戲手把狀態：{槽位: 摘要字串}"""
+        found = {}
+        if xinput is None:
+            return found
+        for slot in range(4):
+            st = XState()
+            if xinput.XInputGetState(slot, ctypes.byref(st)) == 0:
+                g = st.pad
+                sticks = [round(v / 32768, 1) for v in (g.lx, g.ly, g.rx, g.ry)]
+                found[slot] = (f"按鍵 0x{g.buttons:04X} LT {g.lt} RT {g.rt}"
+                               + (f" 搖桿 {sticks}" if any(abs(v) >= 0.5 for v in sticks) else ""))
+        return found
+
+    try:
+        first = pads()
+        add("電腦上接著的遊戲手把（XInput）：" + (f"{len(first)} 支，槽位 {sorted(first)}" if first else "沒有"))
+        if first:
+            add("  有遊戲手把存在時，要留意它是不是 VR 手把被模擬出來的；是的話遊戲會同時收到手把和滑鼠兩種輸入。")
+    except Exception as e:
+        add(f"遊戲手把檢查失敗：{e!r}")
+
+    vr = VR(hand, "room")
+    try:
+        ovr, sysv = vr.ovr, vr.sys
+        print(f"\n接下來 {seconds:.0f} 秒，請拿著手把「依序各按一下」，每顆按完放開再按下一顆：")
+        print("  扳機 → 側握鍵 → A（或 X）→ B（或 Y）→ 按下搖桿 → 把搖桿往上推一下")
+        print("  做完還有時間的話，照平常玩的方式多按幾次側握鍵（換彈的動作）\n")
+        last, t_start = None, time.perf_counter()
+        while time.perf_counter() - t_start < seconds:
+            idx = sysv.getTrackedDeviceIndexForControllerRole(vr.role)
+            if idx == ovr.k_unTrackedDeviceIndexInvalid:
+                state = "找不到手把"
+            else:
+                ok, st = sysv.getControllerState(idx)
+                bits = int(st.ulButtonPressed) if ok else 0
+                pressed = [names.get(b, f"bit{b}") for b in range(64) if bits >> b & 1]
+                axes = [(round(st.rAxis[i].x, 1), round(st.rAxis[i].y, 1)) for i in range(5)]
+                big = {f"軸{i}": a for i, a in enumerate(axes) if abs(a[0]) >= 0.5 or abs(a[1]) >= 0.5}
+                bit = lambda b: bool(bits >> b & 1)
+                seen = {"trigger": vr._analog("trigger", st.rAxis[1].x, bit(ovr.k_EButton_SteamVR_Trigger)),
+                        "grip": vr._analog("grip", st.rAxis[2].x, bit(ovr.k_EButton_Grip)),
+                        "a": bit(ovr.k_EButton_A), "b": bit(ovr.k_EButton_ApplicationMenu),
+                        "stick": bit(ovr.k_EButton_SteamVR_Touchpad)}
+                sends = [f"{n}→{BINDINGS[n]}" for n, on in seen.items() if on]
+                state = (f"原始按鍵 {pressed or '無'}　軸 {big or '無'}　"
+                         f"程式判定並會送出 {sends or '無'}") if ok else "讀不到手把狀態"
+                try:
+                    active = {k: v for k, v in pads().items() if not v.startswith("按鍵 0x0000 LT 0 RT 0") or "搖桿" in v}
+                    if active:
+                        state += f"　｜遊戲手把同時有反應 {active}"
+                except Exception:
+                    pass
+            if state != last:
+                add(f"  {time.perf_counter() - t_start:5.1f}s　{state}")
+                last = state
+            time.sleep(0.01)
+    finally:
+        vr.close()
+    try:
+        out_file.write_text("\n".join(lines), encoding="utf-8")
+        print(f"\n已存到 {out_file.name}")
+    except Exception as e:
+        print(f"寫入失敗：{e}")
+    return out_file.name
+
+
+# ───────────────────────── 設定視窗 ─────────────────────────
+DEFAULT_SETTINGS = {"monitor": 0, "tv_inch": "", "hand": "right", "stability": 3, "response": 3,
+                    "adjust_speed": 8.0, "sens_x": 1.0, "sens_y": 1.0, "predict_ms": 0, "offscreen_reload": True,
+                    "habit_correction": False, "click_stabilize": True, "trigger_point": 0.5}
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    try:
+        s.update({k: v for k, v in json.loads(SETTINGS_FILE.read_text(encoding="utf-8")).items() if k in s})
+    except Exception:
+        pass
+    if s["adjust_speed"] == 4.0:                # 舊版預設值，當時的微調手勢幾乎沒作用，改用新的預設
+        s["adjust_speed"] = DEFAULT_SETTINGS["adjust_speed"]
+    return s
+
+
+def save_settings(s):
+    try:
+        SETTINGS_FILE.write_text(json.dumps(s, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        print(f"設定寫入失敗：{e}")
+
+
+def apply_settings(s):
+    """把設定視窗的數值換成程式內部使用的參數。"""
+    global SMOOTH_MIN_CUTOFF, SMOOTH_BETA, AIM_ADJUST_DEG_PER_SEC, TV_DIAGONAL_INCH, OFFSCREEN_RELOAD, SENS_X, SENS_Y
+    global HABIT_CORRECTION
+    HABIT_CORRECTION = bool(s["habit_correction"])
+    global CLICK_STABILIZE, TRIGGER_POINT
+    CLICK_STABILIZE = bool(s["click_stabilize"])
+    TRIGGER_POINT = min(max(float(s["trigger_point"]), 0.1), 0.95)
+    SMOOTH_MIN_CUTOFF = 3.0 / max(float(s["stability"]), 0.5)      # 穩定度 3 → 1.0（原本的預設值）
+    SMOOTH_BETA = 10.0 * float(s["response"]) / 3.0                # 跟手度 3 → 10.0（原本的預設值）
+    AIM_ADJUST_DEG_PER_SEC = float(s["adjust_speed"])
+    SENS_X, SENS_Y = float(s["sens_x"]), float(s["sens_y"])
+    OFFSCREEN_RELOAD = "right" if s["offscreen_reload"] else None
+    try:
+        TV_DIAGONAL_INCH = float(s["tv_inch"]) or None
+    except (TypeError, ValueError):
+        TV_DIAGONAL_INCH = None
+
+
+class SettingsWindow:
+    """啟動時的設定視窗。按「開始」後視窗會關閉並開始運作，按 F10 結束運作後會再回到這個視窗。"""
+
+    def __init__(self, settings, monitors, message=""):
+        import tkinter as tk
+        from tkinter import ttk
+        self.s, self.monitors, self.action = settings, monitors, None
+        root = self.root = tk.Tk()
+        root.title("QuestGun 設定")
+        root.resizable(False, False)
+        root.option_add("*Font", ("Microsoft JhengHei", 10))
+        root.protocol("WM_DELETE_WINDOW", lambda: self.finish(None))
+        frm = ttk.Frame(root, padding=16)
+        frm.grid()
+        self.vars, row = {}, 0
+
+        def add(label, widget, hint=""):
+            nonlocal row
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", pady=4)
+            widget.grid(row=row, column=1, sticky="we", padx=10)
+            ttk.Label(frm, text=hint, foreground="#666666").grid(row=row, column=2, sticky="w")
+            row += 1
+
+        def slider(key, lo, hi, step, label, hint):
+            var = self.vars[key] = tk.DoubleVar(value=float(settings[key]))
+            add(label, tk.Scale(frm, variable=var, from_=lo, to=hi, resolution=step, orient="horizontal",
+                                length=220, highlightthickness=0), hint)
+
+        names = [f"{i}：{w}×{h}" + ("（主螢幕）" if (x, y) == (0, 0) else f"（位置 {x},{y}）")
+                 for i, (x, y, w, h) in enumerate(monitors)]
+        self.monitor_box = ttk.Combobox(frm, values=names, state="readonly", width=26)
+        self.monitor_box.current(min(int(settings["monitor"]), len(names) - 1))
+        add("遊戲顯示在哪個螢幕", self.monitor_box)
+        self.vars["tv_inch"] = tk.StringVar(value=str(settings["tv_inch"]))
+        add("電視尺寸（吋）", ttk.Entry(frm, textvariable=self.vars["tv_inch"], width=8), "校正時核對用，可留空")
+        self.hand_box = ttk.Combobox(frm, values=["右手", "左手"], state="readonly", width=8)
+        self.hand_box.current(0 if settings["hand"] == "right" else 1)
+        add("用哪一支手把", self.hand_box)
+        slider("stability", 1, 10, 1, "穩定度", "越大越不抖，但靜止時較黏")
+        slider("response", 1, 10, 1, "跟手度", "越大快速甩槍時越跟手")
+        slider("sens_x", 0.5, 1.5, 0.01, "左右移動幅度", "1.00＝槍口實際指向，改了就不是")
+        slider("sens_y", 0.5, 1.5, 0.01, "上下移動幅度", "1.00＝槍口實際指向，改了就不是")
+        slider("adjust_speed", 1, 30, 1, "準心調整速度（度／秒）", "調整模式中推搖桿時")
+        slider("predict_ms", 0, 60, 5, "延遲補償（毫秒）", "覺得準心慢半拍時加大")
+        slider("trigger_point", 0.2, 0.9, 0.05, "扳機觸發點", "越小越淺就擊發，連射越快")
+        self.vars["offscreen_reload"] = tk.BooleanVar(value=bool(settings["offscreen_reload"]))
+        add("畫面外扣扳機", ttk.Checkbutton(frm, text="改送右鍵（換彈）", variable=self.vars["offscreen_reload"]))
+        self.vars["click_stabilize"] = tk.BooleanVar(value=bool(settings["click_stabilize"]))
+        add("點擊穩定", ttk.Checkbutton(frm, text="啟用", variable=self.vars["click_stabilize"]),
+            "按下時游標定住，圖示才點得開；全螢幕遊戲中自動停用")
+        self.vars["habit_correction"] = tk.BooleanVar(value=bool(settings["habit_correction"]))
+        add("瞄準習慣修正", ttk.Checkbutton(frm, text="啟用", variable=self.vars["habit_correction"]),
+            "依校正者的習慣縮放準心，換人玩請關閉")
+
+        if CALIB_FILE.exists():
+            when = time.strftime("%m/%d %H:%M", time.localtime(CALIB_FILE.stat().st_mtime))
+            status = f"已有校正資料（{when}）。頭顯被移動過的話，請按「重新校正」。"
+        else:
+            status = "還沒有校正資料，按「開始」會先進行校正。"
+        ttk.Label(frm, text=status).grid(row=row, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        if message:
+            ttk.Label(frm, text=message, foreground="#cc0000", wraplength=560, justify="left").grid(
+                row=row + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        btns = ttk.Frame(frm)
+        btns.grid(row=row + 2, column=0, columnspan=3, pady=(14, 8))
+        ttk.Button(btns, text="開始", width=12, command=lambda: self.finish("start")).grid(row=0, column=0, padx=6)
+        ttk.Button(btns, text="重新校正", width=12, command=lambda: self.finish("calibrate")).grid(row=0, column=1, padx=6)
+        ttk.Button(btns, text="診斷", width=12, command=lambda: self.finish("diagnose")).grid(row=0, column=2, padx=6)
+        ttk.Button(btns, text="按鍵測試", width=12, command=lambda: self.finish("buttons")).grid(row=0, column=3, padx=6)
+        ttk.Button(btns, text="結束", width=12, command=lambda: self.finish(None)).grid(row=0, column=4, padx=6)
+        ttk.Label(frm, foreground="#666666", justify="left", text=(
+            "開始前：SteamVR 要先開著，頭顯固定放好並保持喚醒。\n"
+            "運作中：F8 暫停／恢復　F9 重新校正　F10 回到這個視窗\n"
+            "手把：扳機＝左鍵　側握＝右鍵　A／X＝中鍵　B／Y＝右鍵　短按搖桿＝鍵盤 5\n"
+            "調準心：按住搖桿 3 秒（嗶一聲）進入調整模式，推搖桿移動準心，\n"
+            "　　　　再按住搖桿 3 秒（嗶兩聲）存檔並退出")).grid(row=row + 3, column=0, columnspan=3, sticky="w")
+
+    def finish(self, action):
+        s = self.s
+        s["monitor"] = max(self.monitor_box.current(), 0)
+        s["hand"] = "left" if self.hand_box.current() == 1 else "right"
+        for key, var in self.vars.items():
+            s[key] = var.get().strip() if key == "tv_inch" else var.get()
+        self.action = action
+        self.root.destroy()
+
+    def show(self):
+        self.root.mainloop()
+        return self.action
+
+
+def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True):
+    """連上 SteamVR，需要時先校正，然後開始運作，直到按 F10。"""
+    vr = VR(hand, anchor)
+    vr.freeze_check = freeze_check
+    vr.predict = predict_ms / 1000.0
+    try:
+        cal = None
+        if CALIB_FILE.exists() and not force_calibrate:
+            cal = json.loads(CALIB_FILE.read_text(encoding="utf-8"))
+            if tuple(cal.get("monitor", ())) != tuple(rect) or cal.get("anchor", "room") != anchor:
+                print("螢幕或基準設定和上次校正時不同，重新校正。")
+                cal = None
+        if cal is None:
+            cal = calibrate(vr, rect)
+        run(vr, Output(rect), cal, rect)
+    finally:
+        vr.close()
+
+
+def gui_main():
+    win_setup()
+    settings, message = load_settings(), ""
+    while True:
+        monitors = list_monitors()
+        action = SettingsWindow(settings, monitors, message).show()
+        save_settings(settings)
+        if action is None:
+            return
+        apply_settings(settings)
+        message = ""
+        if action == "diagnose":
+            print("診斷中，大約需要 10 秒……")
+            try:
+                diagnose(settings["hand"])
+                message = f"診斷完成，結果在終端機視窗裡，也存成了 {DIAG_FILE.name}。"
+            except Exception as e:
+                message = f"診斷失敗：{e!r}"
+            continue
+        if action == "buttons":
+            try:
+                message = f"按鍵測試完成，結果已存成 {button_test(settings['hand'])}。"
+            except SystemExit as e:
+                message = str(e) if isinstance(e.code, str) else "按鍵測試沒有完成。"
+            except Exception as e:
+                message = f"按鍵測試失敗：{e!r}"
+            continue
+        try:
+            rect = monitors[min(int(settings["monitor"]), len(monitors) - 1)]
+            session(rect, settings["hand"], "hmd", float(settings["predict_ms"]), action == "calibrate")
+        except SystemExit as e:                # 連不上 SteamVR、取消校正等，回到設定視窗顯示原因
+            message = str(e) if isinstance(e.code, str) else ""
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            message = f"發生錯誤：{e!r}"
+
+
+# ───────────────────────── 進入點 ─────────────────────────
+def main():
+    ap = argparse.ArgumentParser(description="把 SteamVR 手把當成光槍")
+    ap.add_argument("--calibrate", action="store_true", help="重新校正")
+    ap.add_argument("--hand", choices=["right", "left"], default="right")
+    ap.add_argument("--monitor", type=int, default=0, help="螢幕編號（見 --list-monitors）")
+    ap.add_argument("--list-monitors", action="store_true")
+    ap.add_argument("--anchor", choices=["hmd", "room"], default="hmd",
+                    help="hmd：頭顯固定放著當基準（預設）；room：用房間座標，頭顯可以戴著但原點不能被重設")
+    ap.add_argument("--habit-correction", action="store_true", help="啟用瞄準習慣修正（預設關閉）")
+    ap.add_argument("--allow-frozen-hmd", action="store_true", help="關掉「頭顯位置資料停住」的檢查")
+    ap.add_argument("--predict-ms", type=float, default=0.0, help="姿態預測毫秒數，用來抵銷串流延遲")
+    ap.add_argument("--tv-inch", type=float, default=None, help="電視對角線吋數，校正時用來核對量到的螢幕大小")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--buttons", action="store_true", help="按鍵測試：記錄每顆鍵的原始資料和程式會送出什麼")
+    ap.add_argument("--diagnose", action="store_true", help="檢查 SteamVR、頭顯連線、程式負擔、網路與防火牆")
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:
+        pass
+    if len(sys.argv) == 1 and sys.platform == "win32":      # 不帶參數（例如雙擊 exe）：開設定視窗
+        return gui_main()
+    args = ap.parse_args()
+    global TV_DIAGONAL_INCH, HABIT_CORRECTION
+    TV_DIAGONAL_INCH = args.tv_inch or TV_DIAGONAL_INCH
+    HABIT_CORRECTION = args.habit_correction
+
+    if args.selftest:
+        return selftest()
+    if sys.platform != "win32":
+        sys.exit("除了 --selftest 以外，只能在 Windows 上執行。")
+    win_setup()
+    if args.diagnose:
+        diagnose(args.hand)
+        return
+    if args.buttons:
+        button_test(args.hand)
+        return
+    monitors = list_monitors()
+    if args.list_monitors:
+        for i, (x, y, w, h) in enumerate(monitors):
+            print(f"{i}: {w}x{h} @ ({x},{y}){'  ← 主螢幕' if (x, y) == (0, 0) else ''}")
+        return
+    session(monitors[args.monitor], args.hand, args.anchor, args.predict_ms, args.calibrate,
+            freeze_check=not args.allow_frozen_hmd)
+
+
+if __name__ == "__main__":
+    main()
