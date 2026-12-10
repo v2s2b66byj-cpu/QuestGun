@@ -15,6 +15,9 @@ questgun.py — 把 SteamVR 手把（Quest Touch Pro 等）當成指哪打哪的
     python questgun.py --list-monitors  列出螢幕編號（電視不是主螢幕時用 --monitor N）
     python questgun.py --selftest       不需要 VR，只用模擬資料檢查數學
     python questgun.py --diagnose       檢查 SteamVR、頭顯連線、程式負擔、網路與防火牆
+    python questgun.py --two-player     雙人模式：另一支手把當 2P（設定視窗裡也有開關）
+    python questgun.py --calibrate-p2   重做 2P 的瞄準校正（1P 的校正不動）
+雙人模式另外需要：pip install vgamepad（會一併安裝 ViGEmBus 虛擬手把驅動），以及 2P 版的遊戲外掛
 執行中的鍵盤熱鍵：F8 暫停／恢復　F9 重新校正　F10 結束
 執行中微調準心：按住搖桿（R3）3 秒進入調整模式，推搖桿移動準心，再按住 3 秒存檔並退出
 """
@@ -23,6 +26,7 @@ import collections
 import ctypes
 import json
 import math
+import struct
 import sys
 import time
 from pathlib import Path
@@ -65,6 +69,16 @@ CLICK_REPEAT_WINDOW = 0.6    # 這段時間內在同一處再按一次，沿用�
 TRIGGER_POINT = 0.5          # 扳機（和側握鍵）按到多深算按下，0~1。越小越靈敏
 TRIGGER_RELEASE_GAP = 0.15   # 放回多少才算放開。原本是按到 0.7、放到 0.3，連按時行程太長
 SENS_X, SENS_Y = 1.0, 1.0    # 準心移動幅度（以螢幕中心為基準放大或縮小），由設定視窗調整
+# 雙人模式（2P）：另一支手把當第二把槍。瞄準點寫進共享記憶體給遊戲外掛讀，按鍵則送到虛擬 Xbox 手把
+P2_SHARE_NAME = "QuestGun_P2"   # 共享記憶體的名稱，要和遊戲外掛裡的一致
+P2_BINDINGS = {                 # 2P 手把按鍵 → 虛擬 Xbox 手把的按鍵（名稱見 VirtualPad.BUTTONS，另有 "RT"、"LT"）
+    "trigger": "RT",            # 扳機 = 開槍
+    "grip":    "X",             # 側握鍵 = 換彈（遊戲裡 2P 手把的實際配置，以外掛寫在記錄檔的對照表為準）
+    "a":       "A",             # X / A 鍵 = 確認
+    "b":       "B",             # Y / B 鍵 = 取消
+    "stick":   "START",         # 按搖桿 = START（加入遊戲、暫停）
+}
+P2_STICK_AIM = False            # 同時把 2P 準心位置送到虛擬手把的左搖桿（給光槍軸吃搖桿軸的模擬器用；死亡鬼屋 重製版不要開）
 SCANCODES = {"1": 0x02, "2": 0x03, "5": 0x06, "6": 0x07, "enter": 0x1C,
              "esc": 0x01, "space": 0x39, "tab": 0x0F}
 
@@ -181,19 +195,24 @@ class OneEuro:
 
 # ───────────────────────── SteamVR ─────────────────────────
 class VR:
-    def __init__(self, hand, anchor="hmd"):
+    def __init__(self, hand, anchor="hmd", share=None):
         import openvr
         self.ovr = openvr
+        self.hand = hand
+        self._owner = share is None           # 2P 的手把沿用 1P 已經開好的 SteamVR 連線（share），不重複連線
         self.anchor = anchor                  # "hmd"：以固定放著的頭顯為基準；"room"：以房間座標為基準
         self.problem = None                   # read() 回傳 None 時的原因
         self.hmd_speed = (0.0, 0.0)           # 頭顯的線速度（m/s）與角速度（rad/s）
         self.freeze_check = True
         self._hmd_key, self._hmd_changed = None, time.perf_counter()
-        try:
-            self.sys = openvr.init(openvr.VRApplication_Background)
-        except openvr.OpenVRError as e:
-            detail = f"（{e}）" if str(e) else ""
-            sys.exit(f"連不上 SteamVR{detail}。請先啟動 SteamVR，並確認頭顯已經連上。")
+        if share is not None:
+            self.sys = share.sys
+        else:
+            try:
+                self.sys = openvr.init(openvr.VRApplication_Background)
+            except openvr.OpenVRError as e:
+                detail = f"（{e}）" if str(e) else ""
+                sys.exit(f"連不上 SteamVR{detail}。請先啟動 SteamVR，並確認頭顯已經連上。")
         self.role = (openvr.TrackedControllerRole_LeftHand if hand == "left"
                      else openvr.TrackedControllerRole_RightHand)
         self.poses = (openvr.TrackedDevicePose_t * openvr.k_unMaxTrackedDeviceCount)()
@@ -295,7 +314,8 @@ class VR:
         return out
 
     def close(self):
-        self.ovr.shutdown()
+        if self._owner:
+            self.ovr.shutdown()
 
 
 # ───────────────────────── Windows 輸入與螢幕 ─────────────────────────
@@ -617,13 +637,237 @@ def calibrate(vr, rect):
     return cal
 
 
+# ───────────────────────── 雙人模式（2P） ─────────────────────────
+def calibrate_keep_p2(vr, rect, previous):
+    """重做 1P 的校正，並把先前的 2P 校正留下來（2P 的槍口方向是相對手把本身的，不必跟著重做）。"""
+    cal = calibrate(vr, rect)
+    if previous and previous.get("p2"):
+        cal["p2"] = previous["p2"]
+        CALIB_FILE.write_text(json.dumps(cal, indent=2), encoding="utf-8")
+    return cal
+
+
+def calibrate_p2(vr, rect, cal):
+    """2P 的槍口方向校正。螢幕位置沿用 1P 量到的結果，所以只做「瞄準十字」這一步。"""
+    o, u, v = (np.array(cal[k]) for k in ("o", "u", "v"))
+    hand_name = "左手" if getattr(vr, "hand", "left") == "left" else "右手"
+    total = len(AIM_TARGETS) * AIM_PASSES
+    ui = CalibUI(rect)
+    note, rounds = "", 0
+    while True:
+        samples = []
+        for rnd in range(AIM_PASSES):
+            for i, tgt in enumerate(AIM_TARGETS, 1):
+                warn = ""
+                while True:
+                    ui.show(f"{note}{warn}2P 瞄準校正（{hand_name}的手把）\n\n請 2P 到平常玩的位置，用玩遊戲時的握法和姿勢\n"
+                            f"瞄準十字再扣扳機（{rnd * len(AIM_TARGETS) + i}／{total}）\n\n（Esc 取消）", tgt, "#66ccff")
+                    R, p = wait_trigger(vr, ui)
+                    dist = float(np.linalg.norm(o + tgt[0] * u + tgt[1] * v - p))
+                    if dist >= MIN_AIM_DISTANCE:
+                        break
+                    warn = (f"太近了：手把離十字只有 {dist * 100:.0f} cm。\n"
+                            f"請退到至少 {MIN_AIM_DISTANCE * 100:.0f} cm 外再瞄準。\n\n")
+                note = ""
+                samples.append((R, p, tgt))
+        aim, depth, spread = solve_aim(samples, o, u, v)
+        rounds += 1
+        print(f"2P 校正第 {rounds} 輪：瞄準一致性 {spread:.1f}°")
+        if spread <= MAX_AIM_SPREAD:
+            break
+        if rounds >= 2:                       # 和 1P 一樣，連續兩輪對不起來就停下來
+            ui.show(f"2P 兩輪的方向都對不起來（{spread:.1f}°），先停在這裡。")
+            t_end = time.perf_counter() + 4
+            while time.perf_counter() < t_end:
+                ui.pump()
+                time.sleep(0.02)
+            ui.close()
+            sys.exit("2P 校正沒有完成。1P 的校正不受影響。")
+        note = (f"各發反推出的槍口方向彼此差太多（{spread:.1f}°），這次不採用，請再做一輪。\n"
+                f"每一發都要握穩、真的對準十字之後再扣扳機。\n\n")
+    ui.show(f"2P 校正完成\n\n瞄準一致性 {spread:.1f}°")
+    t_end = time.perf_counter() + 3
+    while time.perf_counter() < t_end:
+        ui.pump()
+        time.sleep(0.02)
+    ui.close()
+    cal["p2"] = {"aim": aim.tolist(), "depth": depth, "hand": getattr(vr, "hand", "left")}
+    CALIB_FILE.write_text(json.dumps(cal, indent=2), encoding="utf-8")
+    print(f"2P 校正已存到 {CALIB_FILE.name}（瞄準一致性 {spread:.1f}°）")
+    return cal
+
+
+class SharedAim:
+    """把 2P 的瞄準點放進具名共享記憶體，遊戲外掛每一幀來讀。
+
+    內容（小端序，共 32 位元組）：識別碼 "QGP2"、版本、計數器（每寫一次加一，外掛靠它判斷程式還活著）、
+    旗標（bit0＝槍口指向螢幕平面，bit1＝落在畫面內）、x、y（0~1，原點在畫面左上角）、保留兩欄。"""
+    FMT = "<IIIIffII"
+    MAGIC = 0x32504751
+
+    def __init__(self, name=P2_SHARE_NAME):
+        import mmap
+        size = struct.calcsize(self.FMT)
+        self.mm = mmap.mmap(-1, size, tagname=name) if sys.platform == "win32" else mmap.mmap(-1, size)
+        self.counter = 0
+        self.write(None, False)
+
+    def write(self, pos, on_screen):
+        self.counter = (self.counter + 1) & 0xFFFFFFFF
+        x, y = (float(pos[0]), float(pos[1])) if pos is not None else (0.5, 0.5)
+        flags = (1 if pos is not None else 0) | (2 if on_screen else 0)
+        struct.pack_into(self.FMT, self.mm, 0, self.MAGIC, 1, self.counter, flags, x, y, 0, 0)
+
+    def close(self):
+        try:
+            self.mm.close()
+        except Exception:
+            pass
+
+
+class VirtualPad:
+    """虛擬 Xbox 360 手把（vgamepad 套件 + ViGEmBus 驅動）。沒有安裝時 ok 為 False，其他方法都不做事。"""
+    BUTTONS = {"A": "A", "B": "B", "X": "X", "Y": "Y", "START": "START", "BACK": "BACK", "LB": "LEFT_SHOULDER",
+               "RB": "RIGHT_SHOULDER", "L3": "LEFT_THUMB", "R3": "RIGHT_THUMB", "UP": "DPAD_UP", "DOWN": "DPAD_DOWN",
+               "LEFT": "DPAD_LEFT", "RIGHT": "DPAD_RIGHT"}
+
+    def __init__(self):
+        self.ok, self.error, self.dirty = False, "", False
+        try:
+            import vgamepad
+            self.vg = vgamepad
+            self.pad = vgamepad.VX360Gamepad()
+            self.ok = True
+        except ImportError:
+            self.error = "還沒安裝 vgamepad"
+        except Exception as e:                # 套件有裝但驅動（ViGEmBus）連不上
+            self.error = f"虛擬手把驅動沒有回應（{e}）"
+
+    def set(self, name, down):
+        if not self.ok:
+            return
+        if name == "RT":
+            self.pad.right_trigger(value=255 if down else 0)
+        elif name == "LT":
+            self.pad.left_trigger(value=255 if down else 0)
+        else:
+            button = getattr(self.vg.XUSB_BUTTON, "XUSB_GAMEPAD_" + self.BUTTONS[name])
+            (self.pad.press_button if down else self.pad.release_button)(button=button)
+        self.dirty = True
+
+    def stick(self, x, y):
+        if self.ok:
+            self.pad.left_joystick_float(x_value_float=float(np.clip(x, -1, 1)), y_value_float=float(np.clip(y, -1, 1)))
+            self.dirty = True
+
+    def flush(self):
+        if self.ok and self.dirty:
+            self.pad.update()
+            self.dirty = False
+
+    def close(self):
+        if self.ok:
+            try:
+                self.pad.reset()
+                self.pad.update()
+            except Exception:
+                pass
+            self.ok = False
+            self.pad = None                   # 放掉物件，虛擬手把就會從系統裡拔除
+
+
+def valid_p2_bindings(bindings):
+    """只留下認得的按鍵名稱，其餘的印出提醒。"""
+    names = set(VirtualPad.BUTTONS) | {"RT", "LT"}
+    good = {}
+    for key, target in dict(bindings or {}).items():
+        target = str(target).upper()
+        if key in ("trigger", "grip", "a", "b", "stick") and target in names:
+            good[key] = target
+        elif target not in ("", "NONE"):
+            print(f"2P 按鍵設定「{key} → {target}」看不懂，已略過。可用的名稱：{'、'.join(sorted(names))}")
+    return good
+
+
+class Player2:
+    """2P：讀另一支手把，把瞄準點交給遊戲外掛，按鍵送到虛擬手把。和 1P 的滑鼠輸出互不干擾。"""
+
+    def __init__(self, vr, cal, share=None, pad=None):
+        self.vr = vr
+        self.share = share or SharedAim()
+        self.pad = pad or VirtualPad()
+        self.filt = OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA)
+        self.held, self.active, self.problem = {}, collections.Counter(), None
+        self.load(cal)
+        if self.pad.ok:
+            print("2P：已建立虛擬 Xbox 手把。" + "　".join(f"{k}→{t}" for k, t in P2_BINDINGS.items()))
+        else:
+            print(f"2P：{self.pad.error}，所以 2P 的按鍵送不出去（準心仍會動）。\n"
+                  f"　　安裝方法：在終端機執行　py -3.11 -m pip install vgamepad　（過程中會跳出 ViGEmBus 驅動的安裝精靈）")
+
+    def load(self, cal):
+        c = cal["p2"]
+        self.o, self.u, self.v = shift_plane(np.array(cal["o"]), np.array(cal["u"]), np.array(cal["v"]), c["depth"])
+        self.aim = np.array(c["aim"])
+
+    def _press(self, target, down):
+        self.active[target] += 1 if down else -1
+        if self.active[target] == (1 if down else 0):     # 兩顆鍵對應同一個輸出時，最後一顆放開才真的放開
+            self.pad.set(target, down)
+
+    def release_all(self):
+        for name in list(self.held):
+            self._press(self.held.pop(name), False)
+
+    def step(self, t0, paused=False):
+        s = None if paused else self.vr.read()
+        if s is None:
+            self.release_all()
+            self.share.write(None, False)                 # 計數器照常前進：外掛知道程式還在，只是現在沒有瞄準點
+            problem = None if paused else self.vr.problem
+            if problem != self.problem and problem:
+                print("2P 暫停輸出：" + problem)
+            self.problem = problem
+            self.pad.flush()
+            return
+        if self.problem:
+            print("2P 追蹤恢復")
+            self.problem = None
+        R, p, btn = s
+        hit = intersect(self.o, self.u, self.v, p, R @ self.aim)
+        if hit is not None:
+            hit = 0.5 + (np.asarray(hit) - 0.5) * [SENS_X, SENS_Y]
+        on_screen = hit is not None and 0 <= hit[0] <= 1 and 0 <= hit[1] <= 1
+        pos = self.filt(np.clip(hit, 0, 1), t0) if hit is not None else None
+        self.share.write(pos, on_screen)
+        for name, target in P2_BINDINGS.items():
+            down = bool(btn.get(name))
+            if down and name not in self.held:
+                if name == "trigger" and not on_screen and OFFSCREEN_RELOAD and P2_BINDINGS.get("grip"):
+                    target = P2_BINDINGS["grip"]          # 和 1P 一樣：有開「畫面外扣扳機」時改送換彈
+                self.held[name] = target
+                self._press(target, True)
+            elif not down and name in self.held:
+                self._press(self.held.pop(name), False)
+        if P2_STICK_AIM and pos is not None:
+            self.pad.stick(pos[0] * 2 - 1, 1 - pos[1] * 2)
+        self.pad.flush()
+
+    def close(self):
+        self.release_all()
+        self.pad.flush()
+        self.pad.close()
+        self.share.close()
+
+
 # ───────────────────────── 主迴圈 ─────────────────────────
-def run(vr, out, cal, rect):
+def run(vr, out, cal, rect, vr2=None):
     def load(c):
         o, u, v = shift_plane(np.array(c["o"]), np.array(c["u"]), np.array(c["v"]), c["depth"])
         return o, u, v, np.array(c["aim"]), c.get("gain", [1.0, 0.0, 1.0, 0.0])
 
     o, u, v, aim, gain = load(cal)
+    p2 = Player2(vr2, cal) if vr2 is not None and cal.get("p2") else None
     filt = OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA)
     trail = collections.deque(maxlen=120)       # 最近的游標位置，供點擊穩定回頭取樣
     freeze, last_click = None, None             # (開始時間, 固定的位置)
@@ -687,12 +931,19 @@ def run(vr, out, cal, rect):
                 print("已暫停" if paused else "已恢復")
             if edge[0x78]:
                 release_all()
-                cal = calibrate(vr, rect)
+                if p2 is not None:
+                    p2.release_all()
+                    p2.pad.flush()
+                cal = calibrate_keep_p2(vr, rect, cal)
                 o, u, v, aim, gain = load(cal)
+                if p2 is not None:
+                    p2.load(cal)
                 if not HABIT_CORRECTION:
                     gain = [1.0, 0.0, 1.0, 0.0]
                 aim0 = aim.copy()
 
+            if p2 is not None:
+                p2.step(t0, paused)
             s = None if paused else vr.read()
             if s is None:
                 release_all()
@@ -798,6 +1049,8 @@ def run(vr, out, cal, rect):
             out.press(BINDINGS["stick"], False)
         if adjust_mode:
             save_adjust("程式結束")
+        if p2 is not None:
+            p2.close()
 
 
 # ───────────────────────── 自我測試（模擬） ─────────────────────────
@@ -1101,7 +1354,8 @@ def button_test(hand="right", seconds=25.0):
 # ───────────────────────── 設定視窗 ─────────────────────────
 DEFAULT_SETTINGS = {"monitor": 0, "tv_inch": "", "hand": "right", "stability": 3, "response": 3,
                     "adjust_speed": 8.0, "sens_x": 1.0, "sens_y": 1.0, "predict_ms": 0, "offscreen_reload": True,
-                    "habit_correction": False, "click_stabilize": True, "trigger_point": 0.5}
+                    "habit_correction": False, "click_stabilize": True, "trigger_point": 0.5,
+                    "two_player": False, "p2_stick_aim": False, "p2_bindings": dict(P2_BINDINGS)}
 
 
 def load_settings():
@@ -1129,6 +1383,10 @@ def apply_settings(s):
     HABIT_CORRECTION = bool(s["habit_correction"])
     global CLICK_STABILIZE, TRIGGER_POINT
     CLICK_STABILIZE = bool(s["click_stabilize"])
+    global P2_STICK_AIM, P2_BINDINGS
+    P2_STICK_AIM = bool(s.get("p2_stick_aim", False))
+    if isinstance(s.get("p2_bindings"), dict):
+        P2_BINDINGS = valid_p2_bindings(s["p2_bindings"])
     TRIGGER_POINT = min(max(float(s["trigger_point"]), 0.1), 0.95)
     SMOOTH_MIN_CUTOFF = 3.0 / max(float(s["stability"]), 0.5)      # 穩定度 3 → 1.0（原本的預設值）
     SMOOTH_BETA = 10.0 * float(s["response"]) / 3.0                # 跟手度 3 → 10.0（原本的預設值）
@@ -1149,7 +1407,7 @@ class SettingsWindow:
         from tkinter import ttk
         self.s, self.monitors, self.action = settings, monitors, None
         root = self.root = tk.Tk()
-        root.title("QuestGun 設定")
+        root.title("QuestGun 設定（2P 開發版）")
         root.resizable(False, False)
         root.option_add("*Font", ("Microsoft JhengHei", 10))
         root.protocol("WM_DELETE_WINDOW", lambda: self.finish(None))
@@ -1195,6 +1453,10 @@ class SettingsWindow:
         add("瞄準習慣修正", ttk.Checkbutton(frm, text="啟用", variable=self.vars["habit_correction"]),
             "依校正者的習慣縮放準心，換人玩請關閉")
 
+        self.vars["two_player"] = tk.BooleanVar(value=bool(settings.get("two_player", False)))
+        add("雙人模式（2P）", ttk.Checkbutton(frm, text="啟用", variable=self.vars["two_player"]),
+            "另一支手把當 2P；需要 vgamepad 和 2P 版的遊戲外掛")
+
         if CALIB_FILE.exists():
             when = time.strftime("%m/%d %H:%M", time.localtime(CALIB_FILE.stat().st_mtime))
             status = f"已有校正資料（{when}）。頭顯被移動過的話，請按「重新校正」。"
@@ -1206,17 +1468,17 @@ class SettingsWindow:
                 row=row + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
         btns = ttk.Frame(frm)
         btns.grid(row=row + 2, column=0, columnspan=3, pady=(14, 8))
-        ttk.Button(btns, text="開始", width=12, command=lambda: self.finish("start")).grid(row=0, column=0, padx=6)
-        ttk.Button(btns, text="重新校正", width=12, command=lambda: self.finish("calibrate")).grid(row=0, column=1, padx=6)
-        ttk.Button(btns, text="診斷", width=12, command=lambda: self.finish("diagnose")).grid(row=0, column=2, padx=6)
-        ttk.Button(btns, text="按鍵測試", width=12, command=lambda: self.finish("buttons")).grid(row=0, column=3, padx=6)
-        ttk.Button(btns, text="結束", width=12, command=lambda: self.finish(None)).grid(row=0, column=4, padx=6)
+        for col, (text, action) in enumerate((("開始", "start"), ("重新校正", "calibrate"), ("校正 2P", "calibrate2"),
+                                              ("診斷", "diagnose"), ("按鍵測試", "buttons"), ("結束", None))):
+            ttk.Button(btns, text=text, width=10, command=lambda a=action: self.finish(a)).grid(row=0, column=col, padx=5)
         ttk.Label(frm, foreground="#666666", justify="left", text=(
             "開始前：SteamVR 要先開著，頭顯固定放好並保持喚醒。\n"
             "運作中：F8 暫停／恢復　F9 重新校正　F10 回到這個視窗\n"
             "手把：扳機＝左鍵　側握＝右鍵　A／X＝中鍵　B／Y＝右鍵　短按搖桿＝鍵盤 5\n"
             "調準心：按住搖桿 3 秒（嗶一聲）進入調整模式，推搖桿移動準心，\n"
-            "　　　　再按住搖桿 3 秒（嗶兩聲）存檔並退出")).grid(row=row + 3, column=0, columnspan=3, sticky="w")
+            "　　　　再按住搖桿 3 秒（嗶兩聲）存檔並退出\n"
+            "2P（另一支手把）：扳機＝RT　側握＝X　X／A 鍵＝A　Y／B 鍵＝B　按搖桿＝START\n"
+            "　　　　要改對應，編輯 questgun_settings.json 裡的 p2_bindings")).grid(row=row + 3, column=0, columnspan=3, sticky="w")
 
     def finish(self, action):
         s = self.s
@@ -1232,21 +1494,34 @@ class SettingsWindow:
         return self.action
 
 
-def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True):
-    """連上 SteamVR，需要時先校正，然後開始運作，直到按 F10。"""
+def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True, two_player=False, calibrate_two=False):
+    """連上 SteamVR，需要時先校正，然後開始運作，直到按 F10。
+    two_player：另一支手把當 2P。calibrate_two：重做 2P 的瞄準校正（1P 的不動）。"""
     vr = VR(hand, anchor)
     vr.freeze_check = freeze_check
     vr.predict = predict_ms / 1000.0
+    vr2 = None
     try:
-        cal = None
-        if CALIB_FILE.exists() and not force_calibrate:
-            cal = json.loads(CALIB_FILE.read_text(encoding="utf-8"))
+        cal, previous = None, None
+        if CALIB_FILE.exists():
+            try:
+                previous = json.loads(CALIB_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                previous = None
+        if previous is not None and not force_calibrate:
+            cal = previous
             if tuple(cal.get("monitor", ())) != tuple(rect) or cal.get("anchor", "room") != anchor:
                 print("螢幕或基準設定和上次校正時不同，重新校正。")
-                cal = None
+                cal, previous = None, None          # 換了螢幕，2P 的校正也一起重做
         if cal is None:
-            cal = calibrate(vr, rect)
-        run(vr, Output(rect), cal, rect)
+            cal = calibrate_keep_p2(vr, rect, previous)
+        if two_player:
+            other = "left" if hand == "right" else "right"
+            vr2 = VR(other, anchor, share=vr)
+            vr2.freeze_check, vr2.predict = freeze_check, vr.predict
+            if calibrate_two or not cal.get("p2") or cal["p2"].get("hand") != other:
+                cal = calibrate_p2(vr2, rect, cal)
+        run(vr, Output(rect), cal, rect, vr2)
     finally:
         vr.close()
 
@@ -1280,7 +1555,9 @@ def gui_main():
             continue
         try:
             rect = monitors[min(int(settings["monitor"]), len(monitors) - 1)]
-            session(rect, settings["hand"], "hmd", float(settings["predict_ms"]), action == "calibrate")
+            session(rect, settings["hand"], "hmd", float(settings["predict_ms"]), action == "calibrate",
+                    two_player=bool(settings.get("two_player")) or action == "calibrate2",
+                    calibrate_two=action == "calibrate2")
         except SystemExit as e:                # 連不上 SteamVR、取消校正等，回到設定視窗顯示原因
             message = str(e) if isinstance(e.code, str) else ""
         except Exception as e:
@@ -1302,6 +1579,8 @@ def main():
     ap.add_argument("--allow-frozen-hmd", action="store_true", help="關掉「頭顯位置資料停住」的檢查")
     ap.add_argument("--predict-ms", type=float, default=0.0, help="姿態預測毫秒數，用來抵銷串流延遲")
     ap.add_argument("--tv-inch", type=float, default=None, help="電視對角線吋數，校正時用來核對量到的螢幕大小")
+    ap.add_argument("--two-player", action="store_true", help="雙人模式：另一支手把當 2P（需要 vgamepad 和 2P 版遊戲外掛）")
+    ap.add_argument("--calibrate-p2", action="store_true", help="重做 2P 的瞄準校正")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--buttons", action="store_true", help="按鍵測試：記錄每顆鍵的原始資料和程式會送出什麼")
     ap.add_argument("--diagnose", action="store_true", help="檢查 SteamVR、頭顯連線、程式負擔、網路與防火牆")
@@ -1333,7 +1612,8 @@ def main():
             print(f"{i}: {w}x{h} @ ({x},{y}){'  ← 主螢幕' if (x, y) == (0, 0) else ''}")
         return
     session(monitors[args.monitor], args.hand, args.anchor, args.predict_ms, args.calibrate,
-            freeze_check=not args.allow_frozen_hmd)
+            freeze_check=not args.allow_frozen_hmd, two_player=args.two_player or args.calibrate_p2,
+            calibrate_two=args.calibrate_p2)
 
 
 if __name__ == "__main__":
