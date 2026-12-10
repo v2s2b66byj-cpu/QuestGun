@@ -72,10 +72,10 @@ SENS_X, SENS_Y = 1.0, 1.0    # 準心移動幅度（以螢幕中心為基準放�
 # 雙人模式（2P）：另一支手把當第二把槍。瞄準點寫進共享記憶體給遊戲外掛讀，按鍵則送到虛擬 Xbox 手把
 P2_SHARE_NAME = "QuestGun_P2"   # 共享記憶體的名稱，要和遊戲外掛裡的一致
 P2_BINDINGS = {                 # 2P 手把按鍵 → 虛擬 Xbox 手把的按鍵（名稱見 VirtualPad.BUTTONS，另有 "RT"、"LT"）
-    "trigger": "RT",            # 扳機 = 開槍
-    "grip":    "X",             # 側握鍵 = 換彈（遊戲裡 2P 手把的實際配置，以外掛寫在記錄檔的對照表為準）
-    "a":       "A",             # X / A 鍵 = 確認
-    "b":       "B",             # Y / B 鍵 = 取消
+    "trigger": "RT",            # 扳機 = 開槍（遊戲的 2P 手把配置：開槍是 RT 或 A）
+    "grip":    "LT",            # 側握鍵 = 換彈（遊戲配置：換彈是 LT 或 B）
+    "a":       "A",             # X / A 鍵 = 確認、復活
+    "b":       "X",             # Y / B 鍵 = 買接關幣（遊戲配置：X）
     "stick":   "START",         # 按搖桿 = START（加入遊戲、暫停）
 }
 P2_STICK_AIM = False            # 同時把 2P 準心位置送到虛擬手把的左搖桿（給光槍軸吃搖桿軸的模擬器用；死亡鬼屋 重製版不要開）
@@ -1366,6 +1366,8 @@ def load_settings():
         pass
     if s["adjust_speed"] == 4.0:                # 舊版預設值，當時的微調手勢幾乎沒作用，改用新的預設
         s["adjust_speed"] = DEFAULT_SETTINGS["adjust_speed"]
+    if s.get("p2_bindings") == {"trigger": "RT", "grip": "X", "a": "A", "b": "B", "stick": "START"}:
+        s["p2_bindings"] = dict(P2_BINDINGS)    # 第一版的預設值是猜的；設定檔裡還是那一組的話，換成對過遊戲的配置
     return s
 
 
@@ -1477,7 +1479,7 @@ class SettingsWindow:
             "手把：扳機＝左鍵　側握＝右鍵　A／X＝中鍵　B／Y＝右鍵　短按搖桿＝鍵盤 5\n"
             "調準心：按住搖桿 3 秒（嗶一聲）進入調整模式，推搖桿移動準心，\n"
             "　　　　再按住搖桿 3 秒（嗶兩聲）存檔並退出\n"
-            "2P（另一支手把）：扳機＝RT　側握＝X　X／A 鍵＝A　Y／B 鍵＝B　按搖桿＝START\n"
+            "2P（另一支手把）：扳機＝RT 開槍　側握＝LT 換彈　X／A 鍵＝A 確認、復活　Y／B 鍵＝X 買接關幣　按搖桿＝START\n"
             "　　　　要改對應，編輯 questgun_settings.json 裡的 p2_bindings")).grid(row=row + 3, column=0, columnspan=3, sticky="w")
 
     def finish(self, action):

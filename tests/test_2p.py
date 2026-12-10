@@ -109,7 +109,7 @@ check("共享記憶體格式", magic == 0x32504751 and ver == 1 and struct.calcs
 check("2P 瞄準點正確", abs(x - 0.70) < 0.002 and abs(y - 0.60) < 0.002 and flags == 3, f"x={x:.4f} y={y:.4f} flags={flags}")
 counters = [r[2] for r in SpyShare.log]
 check("計數器每次都前進", all(b == a + 1 for a, b in zip(counters, counters[1:])) and len(counters) > 100, f"{len(counters)} 筆")
-check("2P 按鍵送到虛擬手把", pads[-1].ev == [("RT", True), ("RT", False), ("X", True), ("X", False)], f"{pads[-1].ev}")
+check("2P 按鍵送到虛擬手把", pads[-1].ev == [("RT", True), ("RT", False), ("LT", True), ("LT", False)], f"{pads[-1].ev}")
 check("結束時手把有關閉", pads[-1].closed)
 
 # ── 3. 2P 指到畫面外、追蹤遺失 ──
@@ -125,7 +125,7 @@ lost = [r for r in SpyShare.log if r[3] == 0]
 last = SpyShare.log[-1]
 check("追蹤遺失時旗標歸零但計數器照走", len(lost) > 20, f"{len(lost)} 筆")
 check("畫面外：位置夾在邊緣、on_screen 旗標關閉", abs(last[4] - 1.0) < 1e-6 and last[3] == 1, f"x={last[4]:.3f} flags={last[3]}")
-check("追蹤遺失自動放開、畫面外扣扳機改送換彈", pads[-1].ev == [("RT", True), ("RT", False), ("X", True), ("X", False)], f"{pads[-1].ev}")
+check("追蹤遺失自動放開、畫面外扣扳機改送換彈", pads[-1].ev == [("RT", True), ("RT", False), ("LT", True), ("LT", False)], f"{pads[-1].ev}")
 
 # ── 4. 沒有 2P 校正或沒開雙人：完全走原本的路 ──
 SpyShare.log = []; n_pads = len(pads)
