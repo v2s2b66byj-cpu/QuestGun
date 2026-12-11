@@ -76,3 +76,7 @@ mcs -target:library -optimize+ -out:QuestGunAbsoluteAim.dll -r:BepInEx.dll -r:0H
 - 這是個人專案，和 Meta、Valve、SEGA 以及遊戲的開發商、發行商都沒有關係。
 - 這裡不包含任何遊戲檔案。外掛需要你自己擁有的遊戲才能使用，只改變準心的移動方式。
 - 只在作者自己的一套設備上測過（Quest 3、Touch Pro、Virtual Desktop、Windows），其他組合不保證能用。
+
+## 授權
+
+[MIT](LICENSE)
