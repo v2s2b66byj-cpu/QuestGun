@@ -1,2 +1,11 @@
 __pycache__/
-*.dll
+# 個人的設定、校正與診斷輸出，不進版本控制
+questgun_settings.json
+questgun_calib.json
+questgun_debug.json
+questgun_diag.txt
+questgun_buttons.txt
+# PyInstaller 產物
+build/
+dist/
+*.spec
