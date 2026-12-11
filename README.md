@@ -2,6 +2,8 @@
 
 把 Meta Quest 的 Touch Pro 手把當成 PC 光槍：遊戲畫面留在電視上，手把指哪裡就打哪裡。
 
+*Use Meta Quest Touch Pro controllers as a PC light gun. The game stays on your TV; the headset sits on a table as a fixed reference, and a small Python bridge turns where the controller points into an absolute mouse position. Includes a BepInEx plugin that gives The House of the Dead: Remake true point-and-shoot aiming. Documentation is in Traditional Chinese.*
+
 Touch Pro 靠手把上的相機自我定位，所以頭顯不用戴，固定放在一旁當基準就好。程式讀手把相對於頭顯的姿態，算出槍口指向電視上的哪一點，再把滑鼠游標移過去。
 
 ## 分支
@@ -84,3 +86,14 @@ mcs -target:library -optimize+ -out:QuestGunAbsoluteAim.dll -r:BepInEx.dll -r:0H
 - 換到沙發另一端，準心會不會偏。
 - 頭顯關機重開之後，舊的校正還能不能用。
 - 其他光槍遊戲和模擬器都還沒有實測。
+
+## 用到的專案
+
+- [pyopenvr](https://github.com/cmbruns/pyopenvr)：從 Python 讀 SteamVR 的手把姿態
+- [BepInEx](https://github.com/BepInEx/BepInEx) 和 [HarmonyX](https://github.com/BepInEx/HarmonyX)：遊戲外掛的載入與修補
+
+## 聲明
+
+- 這是個人專案，和 Meta、Valve、SEGA 以及遊戲的開發商、發行商都沒有關係。
+- 這裡不包含任何遊戲檔案。外掛需要你自己擁有的遊戲才能使用，只改變準心的移動方式。
+- 只在作者自己的一套設備上測過（Quest 3、Touch Pro、Virtual Desktop、Windows），其他組合不保證能用。
