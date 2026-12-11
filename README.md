@@ -91,6 +91,7 @@ mcs -target:library -optimize+ -out:QuestGunAbsoluteAim.dll -r:BepInEx.dll -r:0H
 
 - [pyopenvr](https://github.com/cmbruns/pyopenvr)：從 Python 讀 SteamVR 的手把姿態
 - [BepInEx](https://github.com/BepInEx/BepInEx) 和 [HarmonyX](https://github.com/BepInEx/HarmonyX)：遊戲外掛的載入與修補
+- [vgamepad](https://github.com/yannbouteiller/vgamepad) 和 ViGEmBus：雙人模式的虛擬 Xbox 手把
 
 ## 聲明
 
