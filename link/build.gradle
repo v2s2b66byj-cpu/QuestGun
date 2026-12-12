@@ -1,0 +1,4 @@
+// QuestGun Link：頭顯端的小程式。版本組合：Android Gradle Plugin 9.1.1 + Gradle 9.3.1（見 gradle/wrapper）。
+plugins {
+    id 'com.android.application' version '9.1.1' apply false
+}

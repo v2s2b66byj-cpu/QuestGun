@@ -17,6 +17,8 @@ questgun.py — 把 SteamVR 手把（Quest Touch Pro 等）當成指哪打哪的
     python questgun.py --diagnose       檢查 SteamVR、頭顯連線、程式負擔、網路與防火牆
     python questgun.py --two-player     雙人模式：另一支手把當 2P（設定視窗裡也有開關）
     python questgun.py --calibrate-p2   重做 2P 的瞄準校正（1P 的校正不動）
+    python questgun.py --source link    手把資料改由頭顯裡的 QuestGun Link 直接送來，不需要 SteamVR（設定視窗裡也能選）
+直連模式（--source link）不需要 openvr 套件，但要先在頭顯裡安裝並開啟 QuestGun Link（原始碼在 link 資料夾，用 BuildLink.bat 編譯）
 雙人模式另外需要：pip install vgamepad（會一併安裝 ViGEmBus 虛擬手把驅動），以及 2P 版的遊戲外掛
 執行中的鍵盤熱鍵：F8 暫停／恢復　F9 重新校正　F10 結束
 執行中微調準心：按住搖桿（R3）3 秒進入調整模式，推搖桿移動準心，再按住 3 秒存檔並退出
@@ -79,6 +81,11 @@ P2_BINDINGS = {                 # 2P 手把按鍵 → 虛擬 Xbox 手把的按�
     "stick":   "START",         # 按搖桿 = START（加入遊戲、暫停）
 }
 P2_STICK_AIM = False            # 同時把 2P 準心位置送到虛擬手把的左搖桿（給光槍軸吃搖桿軸的模擬器用；死亡鬼屋 重製版不要開）
+# 手把資料來源。"steamvr"：經串流程式進 SteamVR（原本的做法）；"link"：頭顯裡的 QuestGun Link 直接用 UDP 送來
+SOURCE = "steamvr"
+LINK_HOST = ""                  # 頭顯的 IP。留空就在區域網路上自動尋找
+LINK_RATE_HZ = 90               # 請頭顯用這個更新率送資料（頭顯不支援時會用最接近的）
+LINK_PORT = 28570               # 要和頭顯端 protocol.h 的 kPort 一致
 SCANCODES = {"1": 0x02, "2": 0x03, "5": 0x06, "6": 0x07, "enter": 0x1C,
              "esc": 0x01, "space": 0x39, "tab": 0x0F}
 
@@ -318,6 +325,243 @@ class VR:
             self.ovr.shutdown()
 
 
+# ───────────────────────── QuestGun Link（頭顯直連，不經過 SteamVR） ─────────────────────────
+# 封包格式和頭顯端的 link/app/src/main/cpp/protocol.h 一致：小端序、沒有填充
+LINK_MAGIC = b"QGL1"
+LINK_STATE = struct.Struct("<4sBBHIq7f2ff" + "HHffff7f" * 2)    # 頭顯 → PC，156 位元組
+LINK_HELLO = struct.Struct("<4sBBHf")                           # PC → 頭顯：請把狀態送給我（更新率、預測秒數）
+LINK_HAPTIC = struct.Struct("<4sBBHff")                         # PC → 頭顯：震動（哪隻手、毫秒、強度、頻率）
+LINK_RUNNING, LINK_FOCUSED = 1, 2                               # 狀態旗標
+LINK_ACTIVE, LINK_POS_VALID, LINK_ORI_VALID, LINK_POS_TRACKED = 1, 2, 4, 8   # 手把旗標
+LINK_BUTTONS = {1: "A/X", 2: "B/Y", 4: "搖桿", 8: "選單"}
+
+
+def link_parse(data):
+    """把頭顯送來的一包狀態拆成 dict；不是這個協定的封包回傳 None。"""
+    if len(data) != LINK_STATE.size or data[:4] != LINK_MAGIC:
+        return None
+    f = LINK_STATE.unpack(data)
+    if f[1] != 0x10 or f[2] != 1:
+        return None
+    st = {"flags": f[3], "seq": f[4], "t_ns": f[5], "hmd_pose": list(f[6:13]),
+          "hmd_speed": (f[13], f[14]), "hz": f[15], "hands": []}
+    for i in (16, 29):                           # 左手、右手
+        st["hands"].append({"flags": f[i], "buttons": f[i + 1], "trigger": f[i + 2], "squeeze": f[i + 3],
+                            "stick": (f[i + 4], f[i + 5]), "pose": list(f[i + 6:i + 13])})
+    return st
+
+
+def quat_matrix(x, y, z, w):
+    """四元數（xyzw）轉成 3x3 旋轉矩陣。"""
+    n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]], float)
+
+
+class LinkConn:
+    """和頭顯裡的 QuestGun Link 之間的 UDP 連線。
+
+    背景執行緒每 0.5 秒向頭顯打一次招呼，並持續收狀態；主迴圈只拿最新的一包。
+    連線由 PC 主動發起，頭顯是回覆到同一個埠，所以不需要另外開防火牆規則。"""
+
+    def __init__(self, host="", rate_hz=90, port=None):
+        import socket
+        import threading
+        self.socket = socket
+        self.host, self.port = str(host or "").strip(), int(port or LINK_PORT)
+        self.rate_hz, self.predict = int(rate_hz), 0.0
+        self.peer, self.latest, self.last_rx = None, None, 0.0
+        self.count, self.lost, self._last_seq = 0, 0, None
+        self.arrivals = collections.deque(maxlen=4000)     # 每一包到達的時間，診斷用
+        self.lock = threading.Lock()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self.sock.settimeout(0.1)
+        self.alive = True
+        self.thread = threading.Thread(target=self._loop, name="questgun-link", daemon=True)
+        self.thread.start()
+
+    def _targets(self):
+        if self.peer is not None:
+            return [self.peer]
+        if self.host:
+            return [(self.host, self.port)]
+        addrs = {"255.255.255.255"}                        # 沒指定 IP：對每張網路卡所在的網段廣播
+        try:
+            for ip in self.socket.gethostbyname_ex(self.socket.gethostname())[2]:
+                if not ip.startswith("127."):
+                    addrs.add(ip.rsplit(".", 1)[0] + ".255")
+        except OSError:
+            pass
+        return [(a, self.port) for a in sorted(addrs)]
+
+    def _loop(self):
+        next_hello = 0.0
+        while self.alive:
+            now = time.perf_counter()
+            if now >= next_hello:
+                next_hello = now + 0.5
+                if self.peer is not None and now - self.last_rx > 3.0:
+                    self.peer = None                       # 太久沒收到：頭顯可能換了 IP，重新尋找
+                hello = LINK_HELLO.pack(LINK_MAGIC, 1, 1, max(0, min(self.rate_hz, 65535)), float(self.predict))
+                for target in self._targets():
+                    try:
+                        self.sock.sendto(hello, target)
+                    except OSError:
+                        pass
+            try:
+                data, addr = self.sock.recvfrom(1024)
+            except self.socket.timeout:
+                continue
+            except OSError:                                # Windows：對方沒在聽的時候會回報連線被重設；或還沒送出過任何封包
+                if self.alive:
+                    time.sleep(0.05)
+                continue
+            st = link_parse(data)
+            if st is None:
+                continue
+            now = time.perf_counter()
+            with self.lock:
+                if self._last_seq is not None and 0 < st["seq"] - self._last_seq < 1000:
+                    self.lost += st["seq"] - self._last_seq - 1
+                self._last_seq = st["seq"]
+                self.count += 1
+                self.arrivals.append(now)
+                self.latest, self.last_rx, self.peer = st, now, addr
+
+    def get(self):
+        """回傳（最新的狀態, 它是幾秒前收到的）；還沒收到過就是 (None, 無限大)。"""
+        with self.lock:
+            if self.latest is None:
+                return None, float("inf")
+            return self.latest, time.perf_counter() - self.last_rx
+
+    def send(self, packet):
+        target = self.peer
+        if target is not None:
+            try:
+                self.sock.sendto(packet, target)
+            except OSError:
+                pass
+
+    def close(self):
+        self.alive = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=1.0)
+
+
+class LinkVR:
+    """和 VR 類別同一套介面，但資料直接來自頭顯裡的 QuestGun Link，不需要 SteamVR 和串流程式。
+
+    回傳的是手把「瞄準姿態」相對於頭顯的位置和方向，由頭顯算好再送過來。座標定義和 SteamVR 的不同，
+    所以兩種來源各有自己的校正檔。"""
+    _analog = VR._analog
+
+    def __init__(self, hand, anchor="link", share=None, host=None, rate_hz=None, wait=4.0):
+        self.hand, self.index = hand, (0 if hand == "left" else 1)
+        self.anchor = "link"                  # 校正檔用這個值分辨是哪一種來源量的
+        self._owner = share is None           # 2P 的手把沿用 1P 的連線
+        self.problem = None
+        self.hmd_speed = (0.0, 0.0)
+        self.freeze_check = True              # 直連時用「多久沒收到資料」判斷，這個開關沒有作用
+        self._held = {"trigger": False, "grip": False}
+        self._last_buzz = 0.0
+        if share is not None:
+            self.conn = share.conn
+            return
+        self.conn = LinkConn(LINK_HOST if host is None else host, LINK_RATE_HZ if rate_hz is None else rate_hz)
+        deadline = time.perf_counter() + wait
+        while self.conn.get()[0] is None and time.perf_counter() < deadline:
+            time.sleep(0.05)
+        if self.conn.get()[0] is None:
+            where = self.conn.host or "區域網路上"
+            self.conn.close()
+            sys.exit(f"收不到頭顯的資料（找的是 {where}）。請確認頭顯裡的 QuestGun Link 開著、"
+                     "頭顯和電腦在同一個網路；自動找不到的話，在設定視窗填入頭顯的 IP。")
+
+    @property
+    def predict(self):
+        return self.conn.predict
+
+    @predict.setter
+    def predict(self, seconds):
+        self.conn.predict = float(seconds)
+
+    def read(self):
+        """回傳 (R 3x3, p 3, 按鍵 dict)；資料不可靠時回傳 None，原因放在 self.problem。"""
+        self.problem = None
+        st, age = self.conn.get()
+        if st is None or age > 0.3:
+            self.problem = "收不到頭顯的資料（QuestGun Link 沒開著，或網路中斷）"
+            return None
+        if not st["flags"] & LINK_RUNNING:
+            self.problem = "頭顯裡的 QuestGun Link 沒有在運作（頭顯待機了，或程式被切到背景）"
+            return None
+        if not st["flags"] & LINK_FOCUSED:
+            self.problem = "頭顯裡的 QuestGun Link 不在前景（頭顯裡可能開著選單）"
+            return None
+        h = st["hands"][self.index]
+        if not h["flags"] & LINK_ACTIVE:
+            self.problem = "頭顯找不到這支手把"
+            return None
+        need = LINK_POS_VALID | LINK_ORI_VALID | LINK_POS_TRACKED
+        if (h["flags"] & need) != need:
+            self.problem = f"手把追蹤遺失（狀態碼 {h['flags']:#04x}）"
+            return None
+        self.hmd_speed = st["hmd_speed"]
+        pose, b = h["pose"], h["buttons"]
+        btn = {
+            "trigger": self._analog("trigger", h["trigger"], False),
+            "grip":    self._analog("grip", h["squeeze"], False),
+            "a":       bool(b & 1),
+            "b":       bool(b & 2),
+            "stick":   bool(b & 4),
+            "axis":    (float(h["stick"][0]), float(h["stick"][1])),
+        }
+        return quat_matrix(*pose[3:]), np.array(pose[:3], float), btn
+
+    def haptic(self):
+        """讓手把短震一下。主迴圈會連續呼叫，這裡每 20 毫秒送一次 40 毫秒的震動，接起來就是連續的。"""
+        now = time.perf_counter()
+        if now - self._last_buzz >= 0.02:
+            self._last_buzz = now
+            self.conn.send(LINK_HAPTIC.pack(LINK_MAGIC, 2, self.index, 40, 0.6, 0.0))
+
+    def snapshot(self):
+        """除錯用：記下頭顯送來的原始狀態。"""
+        st, age = self.conn.get()
+        return {"anchor": self.anchor, "source": "link", "age": None if st is None else age,
+                "peer": list(self.conn.peer) if self.conn.peer else None, "state": st}
+
+    def close(self):
+        if self._owner:
+            self.conn.close()
+
+
+def open_vr(hand, anchor="hmd", share=None):
+    """依目前選的資料來源，開 SteamVR 或頭顯直連。"""
+    if SOURCE == "link":
+        return LinkVR(hand, share=share)
+    return VR(hand, anchor, share=share)
+
+
+def select_source(source, host="", rate_hz=None):
+    """切換手把資料來源。兩種來源的座標定義不同，所以各用各的校正檔。"""
+    global SOURCE, LINK_HOST, LINK_RATE_HZ, CALIB_FILE
+    SOURCE = "link" if source == "link" else "steamvr"
+    LINK_HOST = str(host or "").strip()
+    try:
+        LINK_RATE_HZ = int(rate_hz) if rate_hz else LINK_RATE_HZ
+    except (TypeError, ValueError):
+        pass
+    CALIB_FILE = BASE_DIR / ("questgun_calib_link.json" if SOURCE == "link" else "questgun_calib.json")
+
+
 # ───────────────────────── Windows 輸入與螢幕 ─────────────────────────
 def win_setup():
     try:
@@ -528,7 +772,7 @@ def calibrate(vr, rect):
     ui = CalibUI(rect)
     anchor = getattr(vr, "anchor", "room")
     debug["anchor"] = anchor
-    if anchor == "hmd":
+    if anchor in ("hmd", "link"):
         ui.show("開始前：頭顯要放在固定的地方\n\n"
                 "把頭顯放在桌上或架子上，鏡頭朝向房間、不要被擋住。\n"
                 "它必須保持喚醒，而且從現在到玩完都不要碰它。\n\n"
@@ -1130,7 +1374,7 @@ def diagnose(hand="right", seconds=4.0):
     """檢查「誰在用頭顯、頭顯裡在顯示什麼、這支程式佔多少資源、網路和防火牆」，結果存成文字檔。"""
     lines, notes = [], []
     add = lines.append
-    add(f"QuestGun 診斷　{time.strftime('%Y-%m-%d %H:%M:%S')}")
+    add(f"QuestGun 診斷　{time.strftime('%Y-%m-%d %H:%M:%S')}　手把資料來源：{'頭顯直連' if SOURCE == 'link' else 'SteamVR'}")
 
     def section(title, fn):
         add(f"\n【{title}】")
@@ -1156,6 +1400,12 @@ def diagnose(hand="right", seconds=4.0):
                  and e in ("ovrserver_x64.exe", "virtualdesktop.streamer.exe", "alvr dashboard.exe")]
         if len(links) > 1:
             notes.append("同時有多個串流程式在執行：" + "、".join(links) + "。建議只留實際在用的那一個。")
+        if SOURCE == "link":
+            extra = [l for e, l in WATCHED_PROCESSES.items() if e in running
+                     and e in ("vrserver.exe", "vrcompositor.exe", "virtualdesktop.streamer.exe", "ovrserver_x64.exe")]
+            if extra:
+                notes.append("現在是頭顯直連，不需要 SteamVR 和串流程式，但這些還開著：" + "、".join(extra)
+                             + "。關掉可以省下顯卡和網路的負擔。")
 
     def check_steamvr():
         import ctypes as ct
@@ -1230,6 +1480,63 @@ def diagnose(hand="right", seconds=4.0):
         finally:
             vr.close()
 
+    def check_link():
+        vr = LinkVR(hand)
+        try:
+            conn = vr.conn
+            add(f"  頭顯位址：{conn.peer[0] if conn.peer else '未知'}（{'設定裡指定的' if conn.host else '自動找到的'}）")
+            time.sleep(0.3)
+            with conn.lock:
+                conn.arrivals.clear()
+                count0, lost0 = conn.count, conn.lost
+            cpu0, reads, read_ms, bad, t_start = time.process_time(), 0, [], {}, time.perf_counter()
+            while time.perf_counter() - t_start < seconds:
+                t0 = time.perf_counter()
+                if vr.read() is None:
+                    bad[vr.problem] = bad.get(vr.problem, 0) + 1
+                read_ms.append((time.perf_counter() - t0) * 1000)
+                reads += 1
+                time.sleep(max(0.0, 1 / LOOP_HZ - (time.perf_counter() - t0)))
+            wall = time.perf_counter() - t_start
+            with conn.lock:
+                got, lost, times = conn.count - count0, conn.lost - lost0, list(conn.arrivals)
+            st, _ = conn.get()
+            gaps = np.diff(times) * 1000 if len(times) > 1 else np.array([0.0])
+            add(f"  頭顯更新率：{st['hz']:.0f} Hz　收到 {got / wall:.0f} 包／秒　遺失 {lost} 包")
+            add(f"  兩包之間的間隔：平均 {np.mean(gaps):.1f} 毫秒，最久 {np.max(gaps):.1f} 毫秒")
+            add(f"  頭顯裡的程式：{'運作中' if st['flags'] & LINK_RUNNING else '沒有運作'}、"
+                f"{'在前景' if st['flags'] & LINK_FOCUSED else '不在前景'}"
+                f"　姿態取樣時間：{'現在' if st['flags'] & 8 else '系統預測的顯示時間'}")
+            add(f"  頭顯移動速度：每秒 {st['hmd_speed'][0] * 100:.1f} 公分、{math.degrees(st['hmd_speed'][1]):.1f} 度"
+                "（固定放著時應該接近 0）")
+            for name, h in zip(("左手把", "右手把"), st["hands"]):
+                if not h["flags"] & LINK_ACTIVE:
+                    add(f"  {name}：沒有連上")
+                else:
+                    need = LINK_POS_VALID | LINK_ORI_VALID | LINK_POS_TRACKED
+                    tracked = (h["flags"] & need) == need
+                    add(f"  {name}：{'追蹤正常' if tracked else '追蹤遺失'}（狀態碼 {h['flags']:#04x}），"
+                        f"離頭顯 {np.linalg.norm(h['pose'][:3]) * 100:.0f} 公分")
+
+            add(f"\n【這支程式的負擔（取樣 {wall:.0f} 秒）】")
+            cpu = (time.process_time() - cpu0) / wall * 100
+            add(f"  每秒讀取 {reads / wall:.0f} 次，每次平均 {np.mean(read_ms):.2f} 毫秒，最久 {np.max(read_ms):.1f} 毫秒")
+            add(f"  佔用 CPU：一顆核心的 {cpu:.0f}%　不使用顯卡")
+            for reason, n in bad.items():
+                add(f"  有 {n} 次讀不到可用的位置：{reason}")
+            if st["hz"] > 0 and got / wall < 0.9 * st["hz"]:
+                notes.append(f"頭顯每秒送 {st['hz']:.0f} 包，但只收到 {got / wall:.0f} 包。無線網路可能不穩。")
+            if np.max(gaps) > 50:
+                notes.append(f"手把資料中斷過 {np.max(gaps):.0f} 毫秒。偶爾一次沒關係，常常發生的話準心會頓。")
+            if st["hmd_speed"][0] > 0.05 or st["hmd_speed"][1] > 0.3:
+                notes.append("頭顯正在移動。頭顯要放在固定的地方，不能戴著或拿著。")
+            if cpu > 40:
+                notes.append(f"這支程式佔了一顆核心的 {cpu:.0f}%，比預期高。可以把 LOOP_HZ 從 {LOOP_HZ} 調低。")
+            if bad:
+                notes.append("手把資料有中斷：" + "；".join(f"{r}（{n} 次）" for r, n in bad.items()))
+        finally:
+            vr.close()
+
     def check_network():
         ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
               "Get-NetConnectionProfile | ForEach-Object { '  網路 ' + $_.Name + '（' + $_.InterfaceAlias + '）：' + $_.NetworkCategory }; "
@@ -1245,7 +1552,10 @@ def diagnose(hand="right", seconds=4.0):
                 notes.append("目前網路是私人（Private），但 Steam 的防火牆規則都沒有包含私人網路。這會讓串流連線被擋。")
 
     section("相關程式", check_processes)
-    section("SteamVR 與頭顯", check_steamvr)
+    if SOURCE == "link":
+        section("QuestGun Link（頭顯直連）", check_link)
+    else:
+        section("SteamVR 與頭顯", check_steamvr)
     section("網路與防火牆", check_network)
     add("\n【可能有問題的地方】")
     lines.extend(f"  - {n}" for n in notes) if notes else add("  沒有發現明顯的問題。")
@@ -1258,8 +1568,26 @@ def diagnose(hand="right", seconds=4.0):
     return report
 
 
+def _link_button_state(vr):
+    """按鍵測試用：把頭顯直連送來的原始按鍵資料，和這支程式據此會送出什麼，寫成一行文字。"""
+    st, age = vr.conn.get()
+    if st is None or age > 0.3:
+        return "收不到頭顯的資料"
+    h = st["hands"][vr.index]
+    if not h["flags"] & LINK_ACTIVE:
+        return "找不到手把"
+    pressed = [name for bit, name in LINK_BUTTONS.items() if h["buttons"] & bit]
+    analog = {"扳機": round(h["trigger"], 1), "側握": round(h["squeeze"], 1),
+              "搖桿": (round(h["stick"][0], 1), round(h["stick"][1], 1))}
+    big = {k: v for k, v in analog.items() if (max(abs(v[0]), abs(v[1])) if isinstance(v, tuple) else v) >= 0.5}
+    seen = {"trigger": vr._analog("trigger", h["trigger"], False), "grip": vr._analog("grip", h["squeeze"], False),
+            "a": bool(h["buttons"] & 1), "b": bool(h["buttons"] & 2), "stick": bool(h["buttons"] & 4)}
+    sends = [f"{n}→{BINDINGS[n]}" for n, on in seen.items() if on]
+    return f"原始按鍵 {pressed or '無'}　類比 {big or '無'}　程式判定並會送出 {sends or '無'}"
+
+
 def button_test(hand="right", seconds=25.0):
-    """按鍵測試：記錄 SteamVR 回報的原始按鍵資料，和這支程式據此會送出什麼。不會真的送出滑鼠或鍵盤。"""
+    """按鍵測試：記錄 SteamVR（或頭顯直連）回報的原始按鍵資料，和這支程式據此會送出什麼。不會真的送出滑鼠或鍵盤。"""
     names = {0: "System", 1: "ApplicationMenu", 2: "Grip", 7: "A", 32: "Axis0(搖桿)", 33: "Axis1(扳機)",
              34: "Axis2", 35: "Axis3", 36: "Axis4"}
     out_file = BASE_DIR / "questgun_buttons.txt"
@@ -1306,16 +1634,19 @@ def button_test(hand="right", seconds=25.0):
     except Exception as e:
         add(f"遊戲手把檢查失敗：{e!r}")
 
-    vr = VR(hand, "room")
+    link = SOURCE == "link"
+    vr = LinkVR(hand) if link else VR(hand, "room")
     try:
-        ovr, sysv = vr.ovr, vr.sys
+        ovr, sysv = (None, None) if link else (vr.ovr, vr.sys)
         print(f"\n接下來 {seconds:.0f} 秒，請拿著手把「依序各按一下」，每顆按完放開再按下一顆：")
         print("  扳機 → 側握鍵 → A（或 X）→ B（或 Y）→ 按下搖桿 → 把搖桿往上推一下")
         print("  做完還有時間的話，照平常玩的方式多按幾次側握鍵（換彈的動作）\n")
         last, t_start = None, time.perf_counter()
         while time.perf_counter() - t_start < seconds:
-            idx = sysv.getTrackedDeviceIndexForControllerRole(vr.role)
-            if idx == ovr.k_unTrackedDeviceIndexInvalid:
+            idx = None if link else sysv.getTrackedDeviceIndexForControllerRole(vr.role)
+            if link:
+                state = _link_button_state(vr)
+            elif idx == ovr.k_unTrackedDeviceIndexInvalid:
                 state = "找不到手把"
             else:
                 ok, st = sysv.getControllerState(idx)
@@ -1355,7 +1686,8 @@ def button_test(hand="right", seconds=25.0):
 DEFAULT_SETTINGS = {"monitor": 0, "tv_inch": "", "hand": "right", "stability": 3, "response": 3,
                     "adjust_speed": 8.0, "sens_x": 1.0, "sens_y": 1.0, "predict_ms": 0, "offscreen_reload": True,
                     "habit_correction": False, "click_stabilize": True, "trigger_point": 0.5,
-                    "two_player": False, "p2_stick_aim": False, "p2_bindings": dict(P2_BINDINGS)}
+                    "two_player": False, "p2_stick_aim": False, "p2_bindings": dict(P2_BINDINGS),
+                    "source": "steamvr", "link_host": "", "link_rate": 90}
 
 
 def load_settings():
@@ -1386,6 +1718,7 @@ def apply_settings(s):
     global CLICK_STABILIZE, TRIGGER_POINT
     CLICK_STABILIZE = bool(s["click_stabilize"])
     global P2_STICK_AIM, P2_BINDINGS
+    select_source(s.get("source"), s.get("link_host"), s.get("link_rate"))
     P2_STICK_AIM = bool(s.get("p2_stick_aim", False))
     if isinstance(s.get("p2_bindings"), dict):
         P2_BINDINGS = valid_p2_bindings(s["p2_bindings"])
@@ -1439,6 +1772,12 @@ class SettingsWindow:
         self.hand_box = ttk.Combobox(frm, values=["右手", "左手"], state="readonly", width=8)
         self.hand_box.current(0 if settings["hand"] == "right" else 1)
         add("用哪一支手把", self.hand_box)
+        self.source_box = ttk.Combobox(frm, values=["SteamVR（經串流程式）", "頭顯直連（QuestGun Link）"],
+                                       state="readonly", width=26)
+        self.source_box.current(1 if settings.get("source") == "link" else 0)
+        add("手把資料來源", self.source_box, "直連不需要開 SteamVR 和串流程式")
+        self.vars["link_host"] = tk.StringVar(value=str(settings.get("link_host", "")))
+        add("頭顯的 IP（直連用）", ttk.Entry(frm, textvariable=self.vars["link_host"], width=16), "留空會自動尋找")
         slider("stability", 1, 10, 1, "穩定度", "越大越不抖，但靜止時較黏")
         slider("response", 1, 10, 1, "跟手度", "越大快速甩槍時越跟手")
         slider("sens_x", 0.5, 1.5, 0.01, "左右移動幅度", "1.00＝槍口實際指向，改了就不是")
@@ -1464,6 +1803,7 @@ class SettingsWindow:
             status = f"已有校正資料（{when}）。頭顯被移動過的話，請按「重新校正」。"
         else:
             status = "還沒有校正資料，按「開始」會先進行校正。"
+        status = ("頭顯直連：" if SOURCE == "link" else "SteamVR：") + status + "兩種來源各有自己的校正。"
         ttk.Label(frm, text=status).grid(row=row, column=0, columnspan=3, sticky="w", pady=(12, 0))
         if message:
             ttk.Label(frm, text=message, foreground="#cc0000", wraplength=560, justify="left").grid(
@@ -1474,7 +1814,7 @@ class SettingsWindow:
                                               ("診斷", "diagnose"), ("按鍵測試", "buttons"), ("結束", None))):
             ttk.Button(btns, text=text, width=10, command=lambda a=action: self.finish(a)).grid(row=0, column=col, padx=5)
         ttk.Label(frm, foreground="#666666", justify="left", text=(
-            "開始前：SteamVR 要先開著，頭顯固定放好並保持喚醒。\n"
+            "開始前：頭顯固定放好並保持喚醒。來源選 SteamVR 要先開 SteamVR；選頭顯直連要先在頭顯裡開 QuestGun Link。\n"
             "運作中：F8 暫停／恢復　F9 重新校正　F10 回到這個視窗\n"
             "手把：扳機＝左鍵　側握＝右鍵　A／X＝中鍵　B／Y＝右鍵　短按搖桿＝鍵盤 5\n"
             "調準心：按住搖桿 3 秒（嗶一聲）進入調整模式，推搖桿移動準心，\n"
@@ -1486,8 +1826,9 @@ class SettingsWindow:
         s = self.s
         s["monitor"] = max(self.monitor_box.current(), 0)
         s["hand"] = "left" if self.hand_box.current() == 1 else "right"
+        s["source"] = "link" if self.source_box.current() == 1 else "steamvr"
         for key, var in self.vars.items():
-            s[key] = var.get().strip() if key == "tv_inch" else var.get()
+            s[key] = var.get().strip() if key in ("tv_inch", "link_host") else var.get()
         self.action = action
         self.root.destroy()
 
@@ -1497,9 +1838,10 @@ class SettingsWindow:
 
 
 def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True, two_player=False, calibrate_two=False):
-    """連上 SteamVR，需要時先校正，然後開始運作，直到按 F10。
+    """連上手把資料來源（SteamVR 或頭顯直連），需要時先校正，然後開始運作，直到按 F10。
     two_player：另一支手把當 2P。calibrate_two：重做 2P 的瞄準校正（1P 的不動）。"""
-    vr = VR(hand, anchor)
+    vr = open_vr(hand, anchor)
+    anchor = vr.anchor                      # 頭顯直連時是 "link"
     vr.freeze_check = freeze_check
     vr.predict = predict_ms / 1000.0
     vr2 = None
@@ -1519,7 +1861,7 @@ def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True, 
             cal = calibrate_keep_p2(vr, rect, previous)
         if two_player:
             other = "left" if hand == "right" else "right"
-            vr2 = VR(other, anchor, share=vr)
+            vr2 = open_vr(other, anchor, share=vr)
             vr2.freeze_check, vr2.predict = freeze_check, vr.predict
             if calibrate_two or not cal.get("p2") or cal["p2"].get("hand") != other:
                 cal = calibrate_p2(vr2, rect, cal)
@@ -1533,6 +1875,7 @@ def gui_main():
     settings, message = load_settings(), ""
     while True:
         monitors = list_monitors()
+        select_source(settings.get("source"), settings.get("link_host"), settings.get("link_rate"))   # 視窗要顯示對應的校正狀態
         action = SettingsWindow(settings, monitors, message).show()
         save_settings(settings)
         if action is None:
@@ -1583,6 +1926,10 @@ def main():
     ap.add_argument("--tv-inch", type=float, default=None, help="電視對角線吋數，校正時用來核對量到的螢幕大小")
     ap.add_argument("--two-player", action="store_true", help="雙人模式：另一支手把當 2P（需要 vgamepad 和 2P 版遊戲外掛）")
     ap.add_argument("--calibrate-p2", action="store_true", help="重做 2P 的瞄準校正")
+    ap.add_argument("--source", choices=["steamvr", "link"], default="steamvr",
+                    help="手把資料來源。link：頭顯裡的 QuestGun Link 直接送來，不需要 SteamVR")
+    ap.add_argument("--link-host", default="", help="頭顯的 IP（--source link 時用）。不給就自動尋找")
+    ap.add_argument("--link-rate", type=int, default=90, help="直連時請頭顯使用的更新率（Hz）")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--buttons", action="store_true", help="按鍵測試：記錄每顆鍵的原始資料和程式會送出什麼")
     ap.add_argument("--diagnose", action="store_true", help="檢查 SteamVR、頭顯連線、程式負擔、網路與防火牆")
@@ -1602,6 +1949,7 @@ def main():
     if sys.platform != "win32":
         sys.exit("除了 --selftest 以外，只能在 Windows 上執行。")
     win_setup()
+    select_source(args.source, args.link_host, args.link_rate)
     if args.diagnose:
         diagnose(args.hand)
         return

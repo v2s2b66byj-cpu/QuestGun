@@ -1,0 +1,46 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'com.questgun.link'
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = 'com.questgun.link'
+        minSdk = 29
+        targetSdk = 32
+        versionCode = 1
+        versionName = '0.1.0'
+
+        ndk {
+            abiFilters.add('arm64-v8a')
+        }
+        externalNativeBuild {
+            cmake {
+                // OpenXR 載入器的 AAR 是用共用的 C++ 執行庫編的，這裡要一致
+                arguments.add('-DANDROID_STL=c++_shared')
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file('src/main/cpp/CMakeLists.txt')
+            version = '3.22.1'
+        }
+    }
+
+    buildFeatures {
+        prefab = true
+    }
+
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
+    }
+}
+
+dependencies {
+    implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.54'
+}

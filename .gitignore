@@ -2,6 +2,7 @@ __pycache__/
 # 個人的設定、校正與診斷輸出，不進版本控制
 questgun_settings.json
 questgun_calib.json
+questgun_calib_link.json
 questgun_debug.json
 questgun_diag.txt
 questgun_buttons.txt
@@ -9,3 +10,5 @@ questgun_buttons.txt
 build/
 dist/
 *.spec
+# 頭顯端程式的編譯產物（原始碼在 link/）
+QuestGunLink.apk
