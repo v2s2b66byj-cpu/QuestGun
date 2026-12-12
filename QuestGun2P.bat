@@ -1,8 +1,10 @@
 @echo off
-rem Double-click to open the QuestGun settings window - 2P development build.
-rem This folder has its own settings and calibration files; the stable 1P version one folder up is not touched.
+rem Same as QuestGun.bat, but first checks that the virtual gamepad needed for player 2 is installed.
+rem Two-player mode itself is a checkbox in the settings window.
 cd /d "%~dp0"
-py -3.11 -c "import openvr, numpy" 2>nul && (set "PY=py -3.11") || (set "PY=py")
+py -3.11 -c "import numpy" 2>nul && (set "PY=py -3.11") || (set "PY=py")
+%PY% -c "import numpy" 2>nul
+if errorlevel 1 goto nodeps
 %PY% -c "import vgamepad" 2>nul
 if errorlevel 1 goto nopad
 goto run
@@ -14,3 +16,7 @@ echo.
 :run
 %PY% questgun.py
 if errorlevel 1 pause
+exit /b
+:nodeps
+echo Python with the numpy package was not found. Run QuestGun.bat for instructions.
+pause

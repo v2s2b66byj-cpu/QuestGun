@@ -10,7 +10,7 @@ questgun.py — 把 SteamVR 手把（Quest Touch Pro 等）當成指哪打哪的
 用法：
     python questgun.py                  不帶參數：開啟設定視窗（打包成 exe 後雙擊也是這個）
     python questgun.py --calibrate      第一次使用，或頭顯被移動過之後
-    python questgun.py --monitor 1      帶任何參數：不開視窗，直接沿用上次的校正執行
+    python questgun.py --monitor 1      帶任何參數：不開視窗，直接沿用上次的校正執行（不給 --monitor 就自動選最大的螢幕）
     python questgun.py --hand left      改用左手把
     python questgun.py --list-monitors  列出螢幕編號（電視不是主螢幕時用 --monitor N）
     python questgun.py --selftest       不需要 VR，只用模擬資料檢查數學
@@ -81,6 +81,11 @@ P2_BINDINGS = {                 # 2P 手把按鍵 → 虛擬 Xbox 手把的按�
     "stick":   "START",         # 按搖桿 = START（加入遊戲、暫停）
 }
 P2_STICK_AIM = False            # 同時把 2P 準心位置送到虛擬手把的左搖桿（給光槍軸吃搖桿軸的模擬器用；死亡鬼屋 重製版不要開）
+DPI_STATUS = "還沒有設定"          # win_setup() 之後是實際結果，診斷會顯示
+TARGET_DEVICE = ""              # 目前使用的螢幕在 Windows 裡的裝置名稱（例如 \\.\DISPLAY1）。校正檔用它認螢幕
+MONITOR_SETTING = "auto"        # "auto"：自動選最大的螢幕；數字：螢幕編號
+EVENT_FILE_NAME = "questgun_events.txt"
+
 # 手把資料來源。"steamvr"：經串流程式進 SteamVR（原本的做法）；"link"：頭顯裡的 QuestGun Link 直接用 UDP 送來
 SOURCE = "steamvr"
 LINK_HOST = ""                  # 頭顯的 IP。留空就在區域網路上自動尋找
@@ -563,37 +568,266 @@ def select_source(source, host="", rate_hz=None):
 
 
 # ───────────────────────── Windows 輸入與螢幕 ─────────────────────────
-def win_setup():
+def log_event(text):
+    """印出一行訊息，同時附上時間寫進 questgun_events.txt。事後要查「剛才發生了什麼」時看這個檔。"""
+    print(text)
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # 讓座標以實體像素計
+        path = BASE_DIR / EVENT_FILE_NAME
+        if path.exists() and path.stat().st_size > 300_000:        # 太大就只留後半
+            path.write_text(path.read_text(encoding="utf-8", errors="replace")[-150_000:], encoding="utf-8")
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}　{text}\n")
     except Exception:
         pass
+
+
+def win_setup():
+    """要求 Windows 讓這支程式用實體像素看螢幕。沒有這一步，縮放 150% 的 4K 螢幕會被回報成 2560×1440。"""
+    global DPI_STATUS
+    u = ctypes.windll.user32
+    done = False
+    try:
+        u.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u.SetProcessDpiAwarenessContext.restype = ctypes.c_int
+        done = bool(u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))    # 每個螢幕各自計算（第 2 版），Windows 10 1703 起
+    except Exception:
+        pass
+    if not done:
+        try:
+            done = ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0       # 舊一點的 Windows
+        except Exception:
+            pass
+    if not done:
+        try:
+            u.SetProcessDPIAware()
+        except Exception:
+            pass
+    try:
+        level = ctypes.c_int(-1)
+        get = ctypes.windll.shcore.GetProcessDpiAwareness
+        get.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        get(None, ctypes.byref(level))
+        DPI_STATUS = {0: "沒有生效：座標被 Windows 的縮放比例換算過", 1: "部分生效：以主螢幕的縮放比例為準",
+                      2: "已生效：每個螢幕都用實體像素"}.get(level.value, f"未知（{level.value}）")
+    except Exception:
+        DPI_STATUS = "無法查詢"
     ctypes.windll.winmm.timeBeginPeriod(1)               # 讓 sleep 精度到 1ms
+
+
+# Windows 的結構。欄位都用固定寬度的型別，這樣在哪個平台算出來的大小都一樣，離線測試可以核對
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_int32), ("top", ctypes.c_int32), ("right", ctypes.c_int32), ("bottom", ctypes.c_int32)]
+
+
+class _MONITORINFOEXW(ctypes.Structure):                 # 104 位元組
+    _fields_ = [("cbSize", ctypes.c_uint32), ("rcMonitor", _RECT), ("rcWork", _RECT),
+                ("dwFlags", ctypes.c_uint32), ("szDevice", ctypes.c_uint16 * 32)]
+
+
+class _DEVMODEW(ctypes.Structure):                       # 220 位元組；只用到解析度和更新率
+    _fields_ = [("dmDeviceName", ctypes.c_uint16 * 32), ("dmSpecVersion", ctypes.c_uint16),
+                ("dmDriverVersion", ctypes.c_uint16), ("dmSize", ctypes.c_uint16), ("dmDriverExtra", ctypes.c_uint16),
+                ("dmFields", ctypes.c_uint32), ("dmPositionX", ctypes.c_int32), ("dmPositionY", ctypes.c_int32),
+                ("dmDisplayOrientation", ctypes.c_uint32), ("dmDisplayFixedOutput", ctypes.c_uint32),
+                ("dmColor", ctypes.c_int16), ("dmDuplex", ctypes.c_int16), ("dmYResolution", ctypes.c_int16),
+                ("dmTTOption", ctypes.c_int16), ("dmCollate", ctypes.c_int16), ("dmFormName", ctypes.c_uint16 * 32),
+                ("dmLogPixels", ctypes.c_uint16), ("dmBitsPerPel", ctypes.c_uint32), ("dmPelsWidth", ctypes.c_uint32),
+                ("dmPelsHeight", ctypes.c_uint32), ("dmDisplayFlags", ctypes.c_uint32),
+                ("dmDisplayFrequency", ctypes.c_uint32), ("dmICMMethod", ctypes.c_uint32), ("dmICMIntent", ctypes.c_uint32),
+                ("dmMediaType", ctypes.c_uint32), ("dmDitherType", ctypes.c_uint32), ("dmReserved1", ctypes.c_uint32),
+                ("dmReserved2", ctypes.c_uint32), ("dmPanningWidth", ctypes.c_uint32), ("dmPanningHeight", ctypes.c_uint32)]
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+
+class _DC_PATH(ctypes.Structure):                        # DISPLAYCONFIG_PATH_INFO，72 位元組
+    _fields_ = [("srcAdapter", _LUID), ("srcId", ctypes.c_uint32), ("srcModeIdx", ctypes.c_uint32), ("srcFlags", ctypes.c_uint32),
+                ("dstAdapter", _LUID), ("dstId", ctypes.c_uint32), ("dstModeIdx", ctypes.c_uint32),
+                ("outputTechnology", ctypes.c_uint32), ("rotation", ctypes.c_uint32), ("scaling", ctypes.c_uint32),
+                ("refreshNum", ctypes.c_uint32), ("refreshDen", ctypes.c_uint32), ("scanLine", ctypes.c_uint32),
+                ("targetAvailable", ctypes.c_int32), ("dstFlags", ctypes.c_uint32), ("flags", ctypes.c_uint32)]
+
+
+class _DC_HEADER(ctypes.Structure):                      # DISPLAYCONFIG_DEVICE_INFO_HEADER，20 位元組
+    _fields_ = [("type", ctypes.c_uint32), ("size", ctypes.c_uint32), ("adapterId", _LUID), ("id", ctypes.c_uint32)]
+
+
+class _DC_SOURCE_NAME(ctypes.Structure):                 # 84 位元組
+    _fields_ = [("header", _DC_HEADER), ("viewGdiDeviceName", ctypes.c_uint16 * 32)]
+
+
+class _DC_TARGET_NAME(ctypes.Structure):                 # 420 位元組
+    _fields_ = [("header", _DC_HEADER), ("flags", ctypes.c_uint32), ("outputTechnology", ctypes.c_uint32),
+                ("edidManufactureId", ctypes.c_uint16), ("edidProductCodeId", ctypes.c_uint16),
+                ("connectorInstance", ctypes.c_uint32), ("monitorFriendlyDeviceName", ctypes.c_uint16 * 64),
+                ("monitorDevicePath", ctypes.c_uint16 * 128)]
+
+
+def _wstr(buf):
+    """Windows 的寬字元陣列轉成字串。"""
+    return bytes(buf).decode("utf-16-le", "replace").split("\0")[0]
+
+
+def _display_names():
+    """Windows 的裝置名稱（\\\\.\\DISPLAY1）→（螢幕的型號名稱, 接法）。查不到就回傳空的 dict。"""
+    tech = {0: "VGA", 4: "DVI", 5: "HDMI", 6: "LVDS", 10: "DisplayPort", 11: "內建", 0x80000000: "內建"}
+    u = ctypes.windll.user32
+    n_path, n_mode = ctypes.c_uint32(0), ctypes.c_uint32(0)
+    if u.GetDisplayConfigBufferSizes(2, ctypes.byref(n_path), ctypes.byref(n_mode)) != 0:     # 2：只看使用中的
+        return {}
+    paths = (_DC_PATH * max(n_path.value, 1))()
+    modes = (ctypes.c_uint8 * (64 * max(n_mode.value, 1)))()
+    if u.QueryDisplayConfig(2, ctypes.byref(n_path), paths, ctypes.byref(n_mode), modes, None) != 0:
+        return {}
+    names = {}
+    for i in range(n_path.value):
+        src, dst = _DC_SOURCE_NAME(), _DC_TARGET_NAME()
+        src.header.type, src.header.size, src.header.adapterId, src.header.id = 1, ctypes.sizeof(src), paths[i].srcAdapter, paths[i].srcId
+        dst.header.type, dst.header.size, dst.header.adapterId, dst.header.id = 2, ctypes.sizeof(dst), paths[i].dstAdapter, paths[i].dstId
+        if u.DisplayConfigGetDeviceInfo(ctypes.byref(src)) != 0 or u.DisplayConfigGetDeviceInfo(ctypes.byref(dst)) != 0:
+            continue
+        names[_wstr(src.viewGdiDeviceName)] = (_wstr(dst.monitorFriendlyDeviceName).strip(), tech.get(dst.outputTechnology, ""))
+    return names
+
+
+def monitor_info(details=True):
+    """偵測接著的螢幕，回傳每個螢幕一個 dict，主螢幕排第一。
+
+    rect：在這支程式的座標系裡的 (x, y, w, h)，移動滑鼠用這個。device：Windows 的裝置名稱。
+    details=True 時另外查 pixels（Windows 實際輸出的解析度）、hz、name（型號）、link（接法）、inch（面板對角線，
+    螢幕自己回報的，不一定準）。每一項都可能查不到，查不到時維持預設值，不影響其他項目。"""
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    found = []
+    PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                              ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+    def cb(hmon, _hdc, rc, _lp):
+        r = rc.contents
+        found.append((hmon, (r.left, r.top, r.right - r.left, r.bottom - r.top)))
+        return True
+
+    enum = u.EnumDisplayMonitors
+    enum.argtypes = [wintypes.HDC, ctypes.c_void_p, PROC, wintypes.LPARAM]
+    enum(None, None, PROC(cb), 0)
+
+    names = {}
+    if details:
+        try:
+            names = _display_names()
+        except Exception:
+            names = {}
+    infos = []
+    for hmon, rect in found:
+        m = {"rect": rect, "device": "", "primary": rect[:2] == (0, 0), "pixels": (rect[2], rect[3]),
+             "hz": 0, "name": "", "link": "", "inch": None}
+        try:
+            mi = _MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(mi)
+            u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFOEXW)]
+            if u.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                m["device"], m["primary"] = _wstr(mi.szDevice), bool(mi.dwFlags & 1)
+        except Exception:
+            pass
+        if details and m["device"]:
+            try:
+                dm = _DEVMODEW()
+                dm.dmSize = ctypes.sizeof(dm)
+                u.EnumDisplaySettingsW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(_DEVMODEW)]
+                if u.EnumDisplaySettingsW(m["device"], 0xFFFFFFFF, ctypes.byref(dm)) and dm.dmPelsWidth:   # 目前的顯示模式
+                    m["pixels"], m["hz"] = (int(dm.dmPelsWidth), int(dm.dmPelsHeight)), int(dm.dmDisplayFrequency)
+            except Exception:
+                pass
+            try:
+                g = ctypes.windll.gdi32
+                g.CreateDCW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p]
+                g.CreateDCW.restype = ctypes.c_void_p
+                g.GetDeviceCaps.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                g.DeleteDC.argtypes = [ctypes.c_void_p]
+                hdc = g.CreateDCW(m["device"], m["device"], None, None)
+                if hdc:
+                    mm_w, mm_h = g.GetDeviceCaps(hdc, 4), g.GetDeviceCaps(hdc, 6)     # 面板的寬、高（公釐）
+                    g.DeleteDC(hdc)
+                    inch = math.hypot(mm_w, mm_h) / 25.4
+                    if 5 <= inch <= 200:
+                        m["inch"] = inch
+            except Exception:
+                pass
+            m["name"], m["link"] = names.get(m["device"], ("", ""))
+        infos.append(m)
+    return sorted(infos, key=lambda m: (not m["primary"], m["rect"][0], m["rect"][1]))
 
 
 def list_monitors():
     """回傳 [(x, y, w, h), ...]，主螢幕排第一。"""
-    from ctypes import wintypes
-    rects = []
-    PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
-                              ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    return [m["rect"] for m in monitor_info(details=False)]
 
-    def cb(_hmon, _hdc, rc, _lp):
-        r = rc.contents
-        rects.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
-        return True
 
-    enum = ctypes.windll.user32.EnumDisplayMonitors
-    enum.argtypes = [wintypes.HDC, ctypes.c_void_p, PROC, wintypes.LPARAM]
-    enum(None, None, PROC(cb), 0)
-    return sorted(rects, key=lambda r: ((r[0], r[1]) != (0, 0), r[0], r[1]))
+def as_monitor(m):
+    """接受 monitor_info() 的 dict，或只有 (x, y, w, h) 的舊格式，一律變成 dict。"""
+    if isinstance(m, dict):
+        return m
+    rect = tuple(m)
+    return {"rect": rect, "device": "", "primary": rect[:2] == (0, 0), "pixels": (rect[2], rect[3]),
+            "hz": 0, "name": "", "link": "", "inch": None}
+
+
+def monitor_label(m):
+    """給人看的一行描述：型號、實際解析度、更新率、吋數、是不是主螢幕、有沒有被 Windows 縮放。"""
+    m = as_monitor(m)
+    (pw, ph), (_, _, w, h) = m["pixels"], m["rect"]
+    parts = [m["name"] or "螢幕", f"{pw}×{ph}"]
+    if m["hz"] > 1:
+        parts.append(f"{m['hz']} Hz")
+    if m["inch"]:
+        parts.append(f"約 {m['inch']:.0f} 吋")
+    if m["link"]:
+        parts.append(m["link"])
+    notes = []
+    if m["primary"]:
+        notes.append("主螢幕")
+    if w and abs(pw / w - 1) > 0.02:
+        notes.append(f"程式看到的是 {w}×{h}，Windows 縮放 {pw / w * 100:.0f}%")
+    return "　".join(parts) + (f"（{'，'.join(notes)}）" if notes else "")
+
+
+def pick_monitor(setting, monitors):
+    """依設定挑出要用的螢幕，回傳它在清單裡的位置。
+
+    "auto"：挑面板最大的（通常就是電視）；吋數查不到時比解析度，再相同就用主螢幕。數字：直接當編號，超出範圍就用最後一個。"""
+    monitors = [as_monitor(m) for m in monitors]
+    if not monitors:
+        raise SystemExit("找不到任何螢幕。")
+    if str(setting).strip().lower() == "auto":
+        return max(range(len(monitors)), key=lambda i: (monitors[i]["inch"] or 0.0,
+                                                        monitors[i]["pixels"][0] * monitors[i]["pixels"][1],
+                                                        monitors[i]["primary"], -i))
+    try:
+        return min(max(int(setting), 0), len(monitors) - 1)
+    except (TypeError, ValueError):
+        return pick_monitor("auto", monitors)
+
+
+def same_screen(cal, rect, device):
+    """校正檔是不是替這個螢幕量的。
+
+    新的校正檔記了螢幕的裝置名稱，用名稱比：同一個螢幕只是換了解析度，校正仍然有效（校正量的是螢幕在房間裡的位置）。
+    舊的校正檔只記了位置和解析度：左上角位置相同、長寬比也相同，就當成同一個螢幕（只是解析度或縮放的算法不同）。"""
+    if cal.get("monitor_id") and device:
+        return cal["monitor_id"] == device
+    old = tuple(cal.get("monitor", ()))
+    if len(old) != 4 or old[3] <= 0 or rect[3] <= 0:
+        return False
+    return tuple(old[:2]) == tuple(rect[:2]) and abs(old[2] / old[3] - rect[2] / rect[3]) < 0.01
 
 
 class Output:
     """用 SendInput 送出絕對座標滑鼠與鍵盤掃描碼。"""
     MOUSE = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
 
-    def __init__(self, rect):
+    def __init__(self, rect, device=""):
         from ctypes import wintypes
 
         class MOUSEINPUT(ctypes.Structure):
@@ -613,9 +847,27 @@ class Output:
 
         self.INPUT, self.MI, self.KI = INPUT, MOUSEINPUT, KEYBDINPUT
         self.user32 = ctypes.windll.user32
-        self.rect = rect
+        self.rect, self.device = tuple(rect), device
+        self.virt = self._virtual_desktop()
+
+    def _virtual_desktop(self):
         gm = self.user32.GetSystemMetrics
-        self.virt = (gm(76), gm(77), gm(78), gm(79))     # 虛擬桌面 x, y, w, h
+        return (gm(76), gm(77), gm(78), gm(79))          # 虛擬桌面 x, y, w, h
+
+    def refresh(self):
+        """螢幕的解析度或排列改變時（例如遊戲用自己的解析度進全螢幕），更新目標螢幕的位置和大小。有變動時回傳 True。"""
+        if not self.device:
+            return False
+        try:
+            rect = next((tuple(m["rect"]) for m in monitor_info(details=False) if m["device"] == self.device), None)
+            virt = self._virtual_desktop()
+        except Exception:
+            return False
+        if rect is None or rect[2] <= 0 or rect[3] <= 0:      # 切換的瞬間可能查不到，沿用原本的
+            return False
+        changed = rect != self.rect or virt != self.virt
+        self.rect, self.virt = rect, virt
+        return changed
 
     def _send(self, inp):
         self.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
@@ -640,26 +892,36 @@ class Output:
     def key_down(self, vk):
         return bool(self.user32.GetAsyncKeyState(vk) & 0x8000)
 
-    def fullscreen_app(self):
-        """前景視窗是否鋪滿目標螢幕（全螢幕或無邊框視窗的遊戲）。桌面、工作列、開始功能表不算。"""
+    def foreground(self):
+        """前景視窗的（標題, 類別名稱, (x, y, w, h)）；沒有前景視窗時回傳 None。"""
         from ctypes import wintypes
         u = self.user32
         u.GetForegroundWindow.restype = wintypes.HWND
         u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         hwnd = u.GetForegroundWindow()
         if not hwnd:
-            return False
-        name = ctypes.create_unicode_buffer(128)
+            return None
+        name, title = ctypes.create_unicode_buffer(128), ctypes.create_unicode_buffer(200)
         u.GetClassNameW(hwnd, name, 128)
-        if name.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
-                          "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland"):
-            return False
+        u.GetWindowTextW(hwnd, title, 200)
         r = wintypes.RECT()
         if not u.GetWindowRect(hwnd, ctypes.byref(r)):
+            return None
+        return title.value, name.value, (r.left, r.top, r.right - r.left, r.bottom - r.top)
+
+    def fullscreen_app(self):
+        """前景視窗是否鋪滿目標螢幕（全螢幕或無邊框視窗的遊戲）。桌面、工作列、開始功能表不算。"""
+        fg = self.foreground()
+        if fg is None:
+            return False
+        _, name, (left, top, width, height) = fg
+        if name in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                    "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland"):
             return False
         x, y, w, h = self.rect
-        return r.left <= x and r.top <= y and r.right >= x + w and r.bottom >= y + h
+        return left <= x and top <= y and left + width >= x + w and top + height >= y + h
 
 
 # ───────────────────────── 校正流程 ─────────────────────────
@@ -875,7 +1137,7 @@ def calibrate(vr, rect):
         time.sleep(0.02)
     ui.close()
     cal = {"o": o.tolist(), "u": u.tolist(), "v": v.tolist(), "aim": aim.tolist(),
-           "depth": depth, "gain": gain, "monitor": list(rect), "anchor": anchor}
+           "depth": depth, "gain": gain, "monitor": list(rect), "monitor_id": TARGET_DEVICE, "anchor": anchor}
     CALIB_FILE.write_text(json.dumps(cal, indent=2), encoding="utf-8")
     print(f"校正已存到 {CALIB_FILE.name}（瞄準一致性 {spread:.1f}°）")
     return cal
@@ -1115,7 +1377,7 @@ def run(vr, out, cal, rect, vr2=None):
     filt = OneEuro(SMOOTH_MIN_CUTOFF, SMOOTH_BETA)
     trail = collections.deque(maxlen=120)       # 最近的游標位置，供點擊穩定回頭取樣
     freeze, last_click = None, None             # (開始時間, 固定的位置)
-    stabilize, stabilize_checked = CLICK_STABILIZE, 0.0
+    stabilize, stabilize_checked, rect_checked = CLICK_STABILIZE, 0.0, time.perf_counter()
     screen_px = np.array([rect[2], rect[3]], float)
     held = {}                                   # 手把按鍵 → 目前按住的輸出
     last_problem = None
@@ -1136,7 +1398,7 @@ def run(vr, out, cal, rect, vr2=None):
         cal["aim"] = aim.tolist()
         CALIB_FILE.write_text(json.dumps(cal, indent=2), encoding="utf-8")
         moved = math.degrees(math.acos(float(np.clip(aim @ aim0, -1, 1))))
-        print(f"準心調整模式：{reason}，已儲存（和校正結果相差 {moved:.1f}°）")
+        log_event(f"準心調整模式：{reason}，已儲存（和校正結果相差 {moved:.1f}°）")
     aim0 = aim.copy()
     paused, prev_keys = False, {0x77: False, 0x78: False, 0x79: False}
     if not HABIT_CORRECTION:
@@ -1186,6 +1448,14 @@ def run(vr, out, cal, rect, vr2=None):
                     gain = [1.0, 0.0, 1.0, 0.0]
                 aim0 = aim.copy()
 
+            if t0 - rect_checked > 1.0:             # 每秒看一次螢幕有沒有換解析度或換位置
+                rect_checked = t0
+                refresh = getattr(out, "refresh", None)
+                if refresh is not None and refresh():
+                    log_event(f"螢幕的解析度或位置改變：{rect[2]}×{rect[3]} → {out.rect[2]}×{out.rect[3]}，已跟著更新，不用重新校正")
+                    rect = tuple(out.rect)
+                    screen_px = np.array([rect[2], rect[3]], float)
+
             if p2 is not None:
                 p2.step(t0, paused)
             s = None if paused else vr.read()
@@ -1193,12 +1463,12 @@ def run(vr, out, cal, rect, vr2=None):
                 release_all()
                 problem = None if paused else vr.problem
                 if problem != last_problem and problem:
-                    print("暫停輸出：" + problem)
+                    log_event("暫停輸出：" + problem)
                 last_problem = problem
                 time.sleep(0.02)
                 continue
             if last_problem:
-                print("追蹤恢復")
+                log_event("追蹤恢復")
                 last_problem = None
             R, p, btn = s
             dt, t_prev = min(t0 - t_prev, 0.05), t0
@@ -1213,7 +1483,7 @@ def run(vr, out, cal, rect, vr2=None):
                     last_nudge, buzz_until = t0, t0 + (0.25 if adjust_mode else 0.5)
                     signal(adjust_mode)
                     if adjust_mode:
-                        print("準心調整模式：開始。推搖桿移動準心，再按住搖桿 3 秒存檔並退出。")
+                        log_event("準心調整模式：開始。推搖桿移動準心，再按住搖桿 3 秒存檔並退出。")
                     else:
                         save_adjust("結束")
             elif stick_since is not None:
@@ -1254,7 +1524,14 @@ def run(vr, out, cal, rect, vr2=None):
                     now_on = True
                 if now_on != stabilize:
                     stabilize, freeze = now_on, None
-                    print("點擊穩定：" + ("啟用（桌面）" if now_on else "停用（全螢幕程式）"))
+                    where = ""
+                    try:                              # 記下這時候的前景視窗：遊戲被切到背景時，看得出是誰搶了前景
+                        fg = out.foreground() if hasattr(out, "foreground") else None
+                        if fg is not None:
+                            where = f"　前景視窗：「{fg[0]}」（{fg[1]}）{fg[2][2]}×{fg[2][3]}，螢幕 {rect[2]}×{rect[3]}"
+                    except Exception:
+                        pass
+                    log_event("點擊穩定：" + ("啟用（前景不是全螢幕程式）" if now_on else "停用（前景是全螢幕程式）") + where)
             elif not CLICK_STABILIZE or CLICK_STABILIZE_IN_FULLSCREEN:
                 stabilize = CLICK_STABILIZE
 
@@ -1384,6 +1661,24 @@ def diagnose(hand="right", seconds=4.0):
             add(f"  無法檢查：{e}")
         except Exception as e:
             add(f"  檢查時出錯：{e!r}")
+
+    def check_monitors():
+        add(f"  用實體像素看螢幕：{DPI_STATUS}")
+        monitors = monitor_info()
+        chosen = pick_monitor(MONITOR_SETTING, monitors)
+        for i, m in enumerate(monitors):
+            mark = "　← 目前設定使用這個" + ("（自動選的）" if str(MONITOR_SETTING).lower() == "auto" else "") if i == chosen else ""
+            add(f"  {i}：{monitor_label(m)}　位置 {m['rect'][0]},{m['rect'][1]}　{m['device']}{mark}")
+        m = monitors[chosen]
+        if abs(m["pixels"][0] / max(m["rect"][2], 1) - 1) > 0.02:
+            notes.append(f"使用的螢幕實際是 {m['pixels'][0]}×{m['pixels'][1]}，但程式看到的是 {m['rect'][2]}×{m['rect'][3]}。"
+                         "滑鼠位置仍然會換算正確，但多螢幕而且縮放比例不同時可能有偏差。")
+        try:
+            fg = Output(m["rect"], m["device"]).foreground()
+            if fg is not None:
+                add(f"  現在的前景視窗：「{fg[0]}」（{fg[1]}）{fg[2][2]}×{fg[2][3]}")
+        except Exception:
+            pass
 
     procs = {}                                   # pid → 程式名稱
 
@@ -1551,6 +1846,7 @@ def diagnose(hand="right", seconds=4.0):
             if rules and not any(("Private" in l.split("｜")[-1]) or ("Any" in l.split("｜")[-1]) for l in rules):
                 notes.append("目前網路是私人（Private），但 Steam 的防火牆規則都沒有包含私人網路。這會讓串流連線被擋。")
 
+    section("螢幕", check_monitors)
     section("相關程式", check_processes)
     if SOURCE == "link":
         section("QuestGun Link（頭顯直連）", check_link)
@@ -1683,7 +1979,7 @@ def button_test(hand="right", seconds=25.0):
 
 
 # ───────────────────────── 設定視窗 ─────────────────────────
-DEFAULT_SETTINGS = {"monitor": 0, "tv_inch": "", "hand": "right", "stability": 3, "response": 3,
+DEFAULT_SETTINGS = {"monitor": "auto", "tv_inch": "", "hand": "right", "stability": 3, "response": 3,
                     "adjust_speed": 8.0, "sens_x": 1.0, "sens_y": 1.0, "predict_ms": 0, "offscreen_reload": True,
                     "habit_correction": False, "click_stabilize": True, "trigger_point": 0.5,
                     "two_player": False, "p2_stick_aim": False, "p2_bindings": dict(P2_BINDINGS),
@@ -1717,7 +2013,8 @@ def apply_settings(s):
     HABIT_CORRECTION = bool(s["habit_correction"])
     global CLICK_STABILIZE, TRIGGER_POINT
     CLICK_STABILIZE = bool(s["click_stabilize"])
-    global P2_STICK_AIM, P2_BINDINGS
+    global P2_STICK_AIM, P2_BINDINGS, MONITOR_SETTING
+    MONITOR_SETTING = s.get("monitor", "auto")
     select_source(s.get("source"), s.get("link_host"), s.get("link_rate"))
     P2_STICK_AIM = bool(s.get("p2_stick_aim", False))
     if isinstance(s.get("p2_bindings"), dict):
@@ -1740,9 +2037,10 @@ class SettingsWindow:
     def __init__(self, settings, monitors, message=""):
         import tkinter as tk
         from tkinter import ttk
+        monitors = [as_monitor(m) for m in monitors]
         self.s, self.monitors, self.action = settings, monitors, None
         root = self.root = tk.Tk()
-        root.title("QuestGun 設定（2P 開發版）")
+        root.title("QuestGun 設定")
         root.resizable(False, False)
         root.option_add("*Font", ("Microsoft JhengHei", 10))
         root.protocol("WM_DELETE_WINDOW", lambda: self.finish(None))
@@ -1762,13 +2060,17 @@ class SettingsWindow:
             add(label, tk.Scale(frm, variable=var, from_=lo, to=hi, resolution=step, orient="horizontal",
                                 length=220, highlightthickness=0), hint)
 
-        names = [f"{i}：{w}×{h}" + ("（主螢幕）" if (x, y) == (0, 0) else f"（位置 {x},{y}）")
-                 for i, (x, y, w, h) in enumerate(monitors)]
-        self.monitor_box = ttk.Combobox(frm, values=names, state="readonly", width=26)
-        self.monitor_box.current(min(int(settings["monitor"]), len(names) - 1))
-        add("遊戲顯示在哪個螢幕", self.monitor_box)
+        # 第一項是「自動」，後面是偵測到的每一個螢幕
+        auto = pick_monitor("auto", monitors)
+        names = [f"自動：{monitor_label(monitors[auto])}"] + [f"{i}：{monitor_label(m)}" for i, m in enumerate(monitors)]
+        self.monitor_box = ttk.Combobox(frm, values=names, state="readonly", width=max(26, min(64, max(map(len, names)) + 8)))
+        is_auto = str(settings["monitor"]).strip().lower() == "auto"
+        self.monitor_box.current(0 if is_auto else pick_monitor(settings["monitor"], monitors) + 1)
+        add("遊戲顯示在哪個螢幕", self.monitor_box, "" if len(monitors) > 1 else "只偵測到一個螢幕")
         self.vars["tv_inch"] = tk.StringVar(value=str(settings["tv_inch"]))
-        add("電視尺寸（吋）", ttk.Entry(frm, textvariable=self.vars["tv_inch"], width=8), "校正時核對用，可留空")
+        guess = monitors[auto if is_auto else pick_monitor(settings["monitor"], monitors)]["inch"]
+        add("電視尺寸（吋）", ttk.Entry(frm, textvariable=self.vars["tv_inch"], width=8),
+            "校正時核對用，可留空" + (f"（螢幕自己回報約 {guess:.0f} 吋，不一定準）" if guess else ""))
         self.hand_box = ttk.Combobox(frm, values=["右手", "左手"], state="readonly", width=8)
         self.hand_box.current(0 if settings["hand"] == "right" else 1)
         add("用哪一支手把", self.hand_box)
@@ -1824,7 +2126,8 @@ class SettingsWindow:
 
     def finish(self, action):
         s = self.s
-        s["monitor"] = max(self.monitor_box.current(), 0)
+        chosen = self.monitor_box.current()
+        s["monitor"] = "auto" if chosen <= 0 else chosen - 1
         s["hand"] = "left" if self.hand_box.current() == 1 else "right"
         s["source"] = "link" if self.source_box.current() == 1 else "steamvr"
         for key, var in self.vars.items():
@@ -1837,9 +2140,13 @@ class SettingsWindow:
         return self.action
 
 
-def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True, two_player=False, calibrate_two=False):
+def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True, two_player=False, calibrate_two=False,
+            device=""):
     """連上手把資料來源（SteamVR 或頭顯直連），需要時先校正，然後開始運作，直到按 F10。
-    two_player：另一支手把當 2P。calibrate_two：重做 2P 的瞄準校正（1P 的不動）。"""
+    two_player：另一支手把當 2P。calibrate_two：重做 2P 的瞄準校正（1P 的不動）。
+    device：目標螢幕在 Windows 裡的裝置名稱，用來認螢幕，以及在解析度改變時跟著更新。"""
+    global TARGET_DEVICE
+    TARGET_DEVICE = device
     vr = open_vr(hand, anchor)
     anchor = vr.anchor                      # 頭顯直連時是 "link"
     vr.freeze_check = freeze_check
@@ -1854,9 +2161,12 @@ def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True, 
                 previous = None
         if previous is not None and not force_calibrate:
             cal = previous
-            if tuple(cal.get("monitor", ())) != tuple(rect) or cal.get("anchor", "room") != anchor:
+            if not same_screen(cal, rect, device) or cal.get("anchor", "room") != anchor:
                 print("螢幕或基準設定和上次校正時不同，重新校正。")
                 cal, previous = None, None          # 換了螢幕，2P 的校正也一起重做
+            elif device and cal.get("monitor_id") != device:
+                cal["monitor_id"] = device          # 舊的校正檔沒有記螢幕名稱，補上；之後換解析度就不用重新校正
+                CALIB_FILE.write_text(json.dumps(cal, indent=2), encoding="utf-8")
         if cal is None:
             cal = calibrate_keep_p2(vr, rect, previous)
         if two_player:
@@ -1865,7 +2175,7 @@ def session(rect, hand, anchor, predict_ms, force_calibrate, freeze_check=True, 
             vr2.freeze_check, vr2.predict = freeze_check, vr.predict
             if calibrate_two or not cal.get("p2") or cal["p2"].get("hand") != other:
                 cal = calibrate_p2(vr2, rect, cal)
-        run(vr, Output(rect), cal, rect, vr2)
+        run(vr, Output(rect, device), cal, rect, vr2)
     finally:
         vr.close()
 
@@ -1874,7 +2184,7 @@ def gui_main():
     win_setup()
     settings, message = load_settings(), ""
     while True:
-        monitors = list_monitors()
+        monitors = monitor_info()
         select_source(settings.get("source"), settings.get("link_host"), settings.get("link_rate"))   # 視窗要顯示對應的校正狀態
         action = SettingsWindow(settings, monitors, message).show()
         save_settings(settings)
@@ -1899,10 +2209,11 @@ def gui_main():
                 message = f"按鍵測試失敗：{e!r}"
             continue
         try:
-            rect = monitors[min(int(settings["monitor"]), len(monitors) - 1)]
-            session(rect, settings["hand"], "hmd", float(settings["predict_ms"]), action == "calibrate",
+            target = monitors[pick_monitor(settings["monitor"], monitors)]
+            print("使用的螢幕：" + monitor_label(target))
+            session(target["rect"], settings["hand"], "hmd", float(settings["predict_ms"]), action == "calibrate",
                     two_player=bool(settings.get("two_player")) or action == "calibrate2",
-                    calibrate_two=action == "calibrate2")
+                    calibrate_two=action == "calibrate2", device=target["device"])
         except SystemExit as e:                # 連不上 SteamVR、取消校正等，回到設定視窗顯示原因
             message = str(e) if isinstance(e.code, str) else ""
         except Exception as e:
@@ -1911,12 +2222,83 @@ def gui_main():
             message = f"發生錯誤：{e!r}"
 
 
+# ───────────────────────── 安裝遊戲外掛 ─────────────────────────
+GAME_FOLDER = "THE HOUSE OF THE DEAD Remake"      # 遊戲在 Steam 遊戲庫裡的資料夾名稱
+PLUGIN_DLL = "QuestGunAbsoluteAim.dll"
+
+
+def parse_library_folders(vdf_path):
+    """讀 Steam 的 libraryfolders.vdf，回傳裡面列的遊戲庫資料夾。讀不到就回傳空的清單。"""
+    import re
+    try:
+        text = Path(vdf_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [Path(m.replace("\\\\", "\\")) for m in re.findall(r'"path"\s+"([^"]+)"', text)]
+
+
+def steam_libraries():
+    """這台電腦上所有的 Steam 遊戲庫資料夾：從登錄檔找 Steam 裝在哪裡，再讀它的遊戲庫清單。"""
+    roots = []
+    try:
+        import winreg
+        for hive, key, value in ((winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+                                 (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                                 (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath")):
+            try:
+                with winreg.OpenKey(hive, key) as k:
+                    roots.append(winreg.QueryValueEx(k, value)[0])
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    roots += [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"]
+    libs, seen = [], set()
+    for root in roots:
+        root = Path(root)
+        for lib in [root] + parse_library_folders(root / "steamapps" / "libraryfolders.vdf"):
+            if str(lib).lower() not in seen and (lib / "steamapps").is_dir():
+                seen.add(str(lib).lower())
+                libs.append(lib)
+    return libs
+
+
+def find_game(folder=GAME_FOLDER, libraries=None):
+    """在 Steam 的各個遊戲庫裡找遊戲資料夾，找不到回傳 None。"""
+    for lib in (steam_libraries() if libraries is None else libraries):
+        game = Path(lib) / "steamapps" / "common" / folder
+        if game.is_dir():
+            return game
+    return None
+
+
+def install_plugin(version, game_dir=None):
+    """把 plugin/<version>/ 裡的外掛複製進遊戲的 BepInEx\\plugins。成功時回傳說明文字，做不到時用 SystemExit 說明原因。"""
+    import shutil
+    source = BASE_DIR / "plugin" / version / PLUGIN_DLL
+    if not source.is_file():
+        have = sorted(d.name for d in (BASE_DIR / "plugin").glob("*") if (d / PLUGIN_DLL).is_file())
+        raise SystemExit(f"找不到 {source}。有的版本：{'、'.join(have) or '沒有'}")
+    game = Path(game_dir) if game_dir else find_game()
+    if game is None or not game.is_dir():
+        raise SystemExit(f"找不到遊戲資料夾「{GAME_FOLDER}」。請用 --game-dir 指定遊戲裝在哪裡，"
+                         "或把遊戲資料夾拖到 .bat 檔上。")
+    plugins = game / "BepInEx" / "plugins"
+    if not plugins.is_dir():
+        raise SystemExit(f"遊戲資料夾裡沒有 BepInEx\\plugins：{game}\n請先安裝 BepInEx 5.4.x，執行一次遊戲讓它建立資料夾，再回來執行這一步。")
+    try:
+        shutil.copyfile(source, plugins / PLUGIN_DLL)
+    except OSError as e:
+        raise SystemExit(f"複製失敗：{e}\n遊戲開著的話請先關掉；裝在 Program Files 底下時，可能要用系統管理員身分執行。")
+    return f"已把外掛 {version} 裝進 {plugins}"
+
+
 # ───────────────────────── 進入點 ─────────────────────────
 def main():
-    ap = argparse.ArgumentParser(description="把 SteamVR 手把當成光槍")
+    ap = argparse.ArgumentParser(description="把 Meta Quest 的手把當成 PC 光槍")
     ap.add_argument("--calibrate", action="store_true", help="重新校正")
     ap.add_argument("--hand", choices=["right", "left"], default="right")
-    ap.add_argument("--monitor", type=int, default=0, help="螢幕編號（見 --list-monitors）")
+    ap.add_argument("--monitor", default="auto", help="螢幕編號（見 --list-monitors），或 auto：自動選最大的螢幕")
     ap.add_argument("--list-monitors", action="store_true")
     ap.add_argument("--anchor", choices=["hmd", "room"], default="hmd",
                     help="hmd：頭顯固定放著當基準（預設）；room：用房間座標，頭顯可以戴著但原點不能被重設")
@@ -1930,6 +2312,8 @@ def main():
                     help="手把資料來源。link：頭顯裡的 QuestGun Link 直接送來，不需要 SteamVR")
     ap.add_argument("--link-host", default="", help="頭顯的 IP（--source link 時用）。不給就自動尋找")
     ap.add_argument("--link-rate", type=int, default=90, help="直連時請頭顯使用的更新率（Hz）")
+    ap.add_argument("--install-plugin", metavar="VERSION", help="把 plugin/VERSION 裡的遊戲外掛裝進死亡鬼屋重製版，例如 v1.1.0-2P")
+    ap.add_argument("--game-dir", default="", help="遊戲資料夾。不給就從 Steam 的遊戲庫清單裡找")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--buttons", action="store_true", help="按鍵測試：記錄每顆鍵的原始資料和程式會送出什麼")
     ap.add_argument("--diagnose", action="store_true", help="檢查 SteamVR、頭顯連線、程式負擔、網路與防火牆")
@@ -1946,6 +2330,9 @@ def main():
 
     if args.selftest:
         return selftest()
+    if args.install_plugin:
+        print(install_plugin(args.install_plugin, args.game_dir or None))
+        return
     if sys.platform != "win32":
         sys.exit("除了 --selftest 以外，只能在 Windows 上執行。")
     win_setup()
@@ -1956,14 +2343,17 @@ def main():
     if args.buttons:
         button_test(args.hand)
         return
-    monitors = list_monitors()
+    monitors = monitor_info()
     if args.list_monitors:
-        for i, (x, y, w, h) in enumerate(monitors):
-            print(f"{i}: {w}x{h} @ ({x},{y}){'  ← 主螢幕' if (x, y) == (0, 0) else ''}")
+        auto = pick_monitor("auto", monitors)
+        for i, m in enumerate(monitors):
+            print(f"{i}: {monitor_label(m)}　位置 {m['rect'][0]},{m['rect'][1]}{'　← auto 會選這個' if i == auto else ''}")
         return
-    session(monitors[args.monitor], args.hand, args.anchor, args.predict_ms, args.calibrate,
+    target = monitors[pick_monitor(args.monitor, monitors)]
+    print("使用的螢幕：" + monitor_label(target))
+    session(target["rect"], args.hand, args.anchor, args.predict_ms, args.calibrate,
             freeze_check=not args.allow_frozen_hmd, two_player=args.two_player or args.calibrate_p2,
-            calibrate_two=args.calibrate_p2)
+            calibrate_two=args.calibrate_p2, device=target["device"])
 
 
 if __name__ == "__main__":

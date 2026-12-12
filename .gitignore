@@ -6,6 +6,7 @@ questgun_calib_link.json
 questgun_debug.json
 questgun_diag.txt
 questgun_buttons.txt
+questgun_events.txt
 # PyInstaller 產物
 build/
 dist/

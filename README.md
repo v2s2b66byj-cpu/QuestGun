@@ -16,16 +16,18 @@ Touch Pro 靠手把上的相機自我定位，所以頭顯不用戴，固定放�
 
 ## 需要的東西
 
-- Quest 3（或其他能配對 Touch Pro 的頭顯）和 Touch Pro 手把
-- 把頭顯連上 PC 的 SteamVR 的串流程式。開發時用的是 Virtual Desktop。改用下面的「頭顯直連」就不需要串流程式、SteamVR 和 `openvr` 套件
-- Windows、Python 3.11
-- `pip install openvr numpy`
+- Quest 3（或其他能配對 Touch Pro 的頭顯）和 Touch Pro 手把。一般的 Touch 手把要被頭顯的相機看到才能定位，頭顯放在一旁時不適用
+- Windows 10 或 11，Python 3（開發時用 3.11），`py -m pip install numpy`
+- 手把資料進 PC 的方式，二選一：
+  - **頭顯直連**（建議）：在頭顯裡側載一個小程式，PC 上不需要 SteamVR 和串流程式。見下面「頭顯直連」
+  - **SteamVR**：需要把頭顯連上 SteamVR 的串流程式（開發時用 Virtual Desktop），另外 `py -m pip install openvr`
+- 螢幕不用設定：程式會列出每個螢幕的型號、實際解析度、更新率和大概的吋數，預設自動選最大的那個（通常就是電視），也可以自己指定。校正量的是螢幕在房間裡的位置，所以之後換解析度、遊戲用自己的解析度進全螢幕，都不用重新校正
 
 ## 用法
 
 1. 用不透光膠帶貼住頭顯內側的接近感測器，讓它不會待機。
 2. 戴上頭顯連上 SteamVR，確認頭顯裡是空白場景，然後把頭顯固定放好，之後不要移動它。
-3. 雙擊 `QuestGun.bat`（要玩雙人就用 `QuestGun2P.bat`，見下面「雙人模式」），在設定視窗選螢幕和慣用手，按「開始」。
+3. 雙擊 `QuestGun.bat`（要玩雙人就用 `QuestGun2P.bat`，見下面「雙人模式」），在設定視窗確認螢幕、選慣用手和手把資料來源，按「開始」。
 4. 第一次會進校正：先用手把碰螢幕的四個角，再到平常玩的位置瞄準畫面上的十字扣扳機。
 5. 熱鍵：F8 暫停、F9 重新校正、F10 回設定視窗。按住搖桿 3 秒進出準心調整模式。
 
@@ -35,6 +37,7 @@ Touch Pro 靠手把上的相機自我定位，所以頭顯不用戴，固定放�
 
 - Virtual Desktop 裡「在電腦上模擬手把」的選項要關掉。
 - SteamVR 開著時從 Steam 啟動遊戲，遊戲可能被放進頭顯裡的劇院模式，幀數會掉很多。退出劇院模式即可。
+- 運作中的重要事件會附上時間寫進 `questgun_events.txt`：追蹤中斷、螢幕換解析度、遊戲被切到背景時是哪個視窗在前景。遊戲莫名其妙跳出來時先看這個檔。
 
 ## 雙人模式
 
@@ -51,7 +54,7 @@ Touch Pro 靠手把上的相機自我定位，所以頭顯不用戴，固定放�
 
 - 2P 的準心位置是以遊戲畫面佔滿校正的那個螢幕來算的，要用全螢幕玩。
 - 2P 還沒有準心調整模式。
-- 兩個 `.bat` 裡的遊戲路徑寫的是 Steam 的預設安裝位置。
+- 兩個 `.bat` 會從 Steam 的遊戲庫清單找遊戲裝在哪裡。找不到時，把遊戲資料夾拖到 `.bat` 檔上。
 
 ## 頭顯直連（QuestGun Link，不需要 SteamVR）
 
@@ -118,6 +121,7 @@ mcs -target:library -optimize+ -out:QuestGunAbsoluteAim.dll -r:BepInEx.dll -r:0H
 | `BuildLink.bat` | 編譯 QuestGun Link，並可直接裝進 USB 接著的頭顯 |
 | `LinkStart.bat` | 在 USB 接著的頭顯上啟動 QuestGun Link，顯示頭顯的 IP 和程式記錄 |
 | `tests/test_link.py` | 直連路徑的離線測試（假的頭顯，不需要 VR） |
+| `tests/test_monitor.py` | 螢幕偵測、自動選螢幕、換解析度、外掛安裝的離線測試 |
 | `build_exe.bat` | 用 PyInstaller 打包成 exe（還沒實際跑過） |
 | `plugin/` | 死亡鬼屋 重製版的外掛原始碼和編譯好的 DLL |
 
@@ -129,6 +133,7 @@ mcs -target:library -optimize+ -out:QuestGunAbsoluteAim.dll -r:BepInEx.dll -r:0H
 - 換到沙發另一端，準心會不會偏。
 - 頭顯關機重開之後，舊的校正還能不能用。
 - 其他光槍遊戲和模擬器都還沒有實測。
+- 螢幕的型號、吋數偵測，和 Steam 遊戲庫的搜尋，只在離線測試裡驗證過邏輯，還沒有在各種螢幕組合上實測。
 
 ## 用到的專案
 
@@ -141,7 +146,7 @@ mcs -target:library -optimize+ -out:QuestGunAbsoluteAim.dll -r:BepInEx.dll -r:0H
 
 - 這是個人專案，和 Meta、Valve、SEGA 以及遊戲的開發商、發行商都沒有關係。
 - 這裡不包含任何遊戲檔案。外掛需要你自己擁有的遊戲才能使用，只改變準心的移動方式。
-- 只在作者自己的一套設備上測過（Quest 3、Touch Pro、Virtual Desktop、Windows），其他組合不保證能用。
+- 只在作者自己的一套設備上測過（Quest 3、Touch Pro、Windows，SteamVR 路徑用 Virtual Desktop），其他組合不保證能用。遇到問題歡迎開 issue，附上設定視窗「診斷」產生的 `questgun_diag.txt`。
 
 ## 授權
 

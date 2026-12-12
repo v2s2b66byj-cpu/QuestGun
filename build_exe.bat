@@ -18,6 +18,6 @@ pause
 exit /b 0
 :fail
 echo.
-echo Build failed. Copy the messages above and send them to Claude.
+echo Build failed. Copy the messages above when asking for help.
 pause
 exit /b 1

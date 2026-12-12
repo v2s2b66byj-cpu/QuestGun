@@ -1,21 +1,15 @@
 @echo off
-rem Copies the 2P development v1.1.0 QuestGun plugin into the game. Close the game before running this.
-set "DEST=C:\Program Files (x86)\Steam\steamapps\common\THE HOUSE OF THE DEAD Remake\BepInEx\plugins"
+rem Copies the two-player (v1.1.0) QuestGun plugin into THE HOUSE OF THE DEAD Remake. Close the game before running this.
+rem The game folder is looked up in Steam's library list. If it is not found, drag the game folder onto this file,
+rem or run:   Install2PPlugin.bat "D:\SteamLibrary\steamapps\common\THE HOUSE OF THE DEAD Remake"
 cd /d "%~dp0"
-if not exist "%DEST%\" goto nofolder
-copy /y "plugin\v1.1.0-2P\QuestGunAbsoluteAim.dll" "%DEST%\QuestGunAbsoluteAim.dll"
-if errorlevel 1 goto failed
+py -3.11 -c "import numpy" 2>nul && (set "PY=py -3.11") || (set "PY=py")
+if "%~1"=="" goto auto
+%PY% questgun.py --install-plugin v1.1.0-2P --game-dir "%~1"
+goto end
+:auto
+%PY% questgun.py --install-plugin v1.1.0-2P
+:end
 echo.
-echo OK: the game now uses the 2P development v1.1.0 plugin. To switch back, run Restore1PPlugin.bat.
+echo To switch to the other version, run Restore1PPlugin.bat.
 pause
-exit /b 0
-:nofolder
-echo Game plugin folder not found:
-echo   "%DEST%"
-pause
-exit /b 1
-:failed
-echo.
-echo FAILED. Close the game first, then run this again.
-pause
-exit /b 1
